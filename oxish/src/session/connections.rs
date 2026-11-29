@@ -1,9 +1,5 @@
 use core::{
-    fmt,
-    future::Future,
-    mem,
-    pin::Pin,
-    str,
+    fmt, mem, str,
     task::{Context, Poll},
     time::Duration,
 };
@@ -289,7 +285,7 @@ impl Channels {
         }
 
         // The client is no longer listening for output or exit status. Kill the shell,
-        // but keep the channel around so `TerminalsFuture` can reap the process before
+        // but keep the channel around so the polling loop can reap the process before
         // the channel is dropped.
         match channel.terminal.take() {
             Some(
@@ -319,29 +315,13 @@ impl Channels {
         Ok(())
     }
 
-    pub(crate) fn channels_mut(&mut self) -> &mut BTreeMap<u32, Channel> {
-        &mut self.channels
-    }
-}
-
-pub(crate) struct TerminalsFuture<'a> {
-    channels: &'a mut BTreeMap<u32, Channel>,
-    write: &'a mut WriteState,
-}
-
-impl<'a> TerminalsFuture<'a> {
-    pub(crate) fn new(channels: &'a mut BTreeMap<u32, Channel>, write: &'a mut WriteState) -> Self {
-        Self { channels, write }
-    }
-}
-
-impl<'a> Future for TerminalsFuture<'a> {
-    type Output = Result<(), Error>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let Self { channels, write } = &mut *self;
+    pub(crate) fn poll_io(
+        &mut self,
+        write: &mut WriteState,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Error>> {
         let mut remove = None;
-        'channels: for (&local_id, channel) in channels.iter_mut() {
+        'channels: for (&local_id, channel) in &mut self.channels {
             let Some(state) = &mut channel.terminal else {
                 continue;
             };
@@ -478,7 +458,7 @@ impl<'a> Future for TerminalsFuture<'a> {
         }
 
         if let Some(local_id) = remove {
-            channels.remove(&local_id);
+            self.channels.remove(&local_id);
             return Poll::Ready(Ok(()));
         }
 
