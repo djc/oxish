@@ -15,9 +15,8 @@ use proto::{
     channels::{
         ChannelClose, ChannelData, ChannelEof, ChannelOpen, ChannelOpenConfirmation,
         ChannelOpenFailure, ChannelRequest, ChannelRequestFailure, ChannelRequestSuccess,
-        ChannelRequestType, ChannelWindowAdjust, PtyReq,
+        ChannelRequestType, ChannelType, ChannelWindowAdjust, PtyReq,
     },
-    named::ChannelType,
 };
 use tracing::{debug, info, warn};
 

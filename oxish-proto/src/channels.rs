@@ -3,7 +3,9 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 use tracing::warn;
 
-use crate::{Decode, Decoded, Encode, IncomingPacket, MessageType, ProtoError, named::ChannelType};
+use crate::{
+    Decode, Decoded, Encode, IncomingPacket, MessageType, ProtoError, named::ChannelTypeName,
+};
 
 /// The `SSH_MSG_CHANNEL_OPEN` message
 ///
@@ -26,10 +28,7 @@ impl<'a> TryFrom<IncomingPacket<'a>> for ChannelOpen<'a> {
     fn try_from(packet: IncomingPacket<'a>) -> Result<Self, Self::Error> {
         packet.expect(&[MessageType::ChannelOpen])?;
 
-        let Decoded {
-            value: r#type,
-            next,
-        } = ChannelType::decode(packet.payload)?;
+        let Decoded { value: name, next } = ChannelTypeName::decode(packet.payload)?;
 
         let Decoded {
             value: sender_channel,
@@ -46,17 +45,16 @@ impl<'a> TryFrom<IncomingPacket<'a>> for ChannelOpen<'a> {
             next,
         } = u32::decode(next)?;
 
-        match r#type {
-            ChannelType::Session => match next.is_empty() {
-                true => {}
-                false => {
-                    return Err(ProtoError::InvalidPacket(
-                        "extra data in channel open packet",
-                    ));
-                }
-            },
-            ChannelType::Unknown(_) => {}
-        }
+        let r#type = match name {
+            ChannelTypeName::Session if next.is_empty() => ChannelType::Session,
+            ChannelTypeName::Session => {
+                return Err(ProtoError::InvalidPacket(
+                    "extra data in channel open packet",
+                ));
+            }
+            ChannelTypeName::DirectTcpip => ChannelType::DirectTcpip(DirectTcpip::decode(next)?),
+            ChannelTypeName::Unknown(name) => ChannelType::Unknown(name),
+        };
 
         Ok(ChannelOpen {
             r#type,
@@ -64,6 +62,76 @@ impl<'a> TryFrom<IncomingPacket<'a>> for ChannelOpen<'a> {
             initial_window_size,
             maximum_packet_size,
         })
+    }
+}
+
+/// Channel types for `SSH_MSG_CHANNEL_OPEN`
+///
+/// See <https://www.rfc-editor.org/rfc/rfc4250#section-4.9.1>.
+#[non_exhaustive]
+#[derive(Debug, Eq, PartialEq)]
+pub enum ChannelType<'a> {
+    /// `session`
+    ///
+    /// As defined in <https://www.rfc-editor.org/rfc/rfc4254#section-6.1>.
+    Session,
+    /// `direct-tcpip`
+    ///
+    /// As defined in <https://www.rfc-editor.org/rfc/rfc4254#section-7.2>.
+    DirectTcpip(DirectTcpip<'a>),
+    /// A channel type not known to this implementation
+    Unknown(&'a str),
+}
+
+#[doc = "The type-specific fields of an RFC 4254 `direct-tcpip` channel open."]
+#[derive(Debug, Eq, PartialEq)]
+pub struct DirectTcpip<'a> {
+    #[doc = "The destination host as seen from the SSH server."]
+    pub host: &'a str,
+    #[doc = "The destination port as a wire value."]
+    pub port: u32,
+    #[doc = "The originator address reported by the SSH client."]
+    pub originator_address: &'a str,
+    #[doc = "The originator port reported by the SSH client as a wire value."]
+    pub originator_port: u32,
+}
+
+impl<'a> DirectTcpip<'a> {
+    fn decode(bytes: &'a [u8]) -> Result<Self, ProtoError> {
+        let Decoded { value: host, next } = Self::decode_address(bytes)?;
+        let Decoded { value: port, next } = u32::decode(next)?;
+        let Decoded {
+            value: originator_address,
+            next,
+        } = Self::decode_address(next)?;
+        let Decoded {
+            value: originator_port,
+            next,
+        } = u32::decode(next)?;
+        if !next.is_empty() {
+            return Err(ProtoError::InvalidPacket(
+                "extra data in direct-tcpip channel open",
+            ));
+        }
+
+        Ok(Self {
+            host,
+            port,
+            originator_address,
+            originator_port,
+        })
+    }
+
+    fn decode_address(bytes: &'a [u8]) -> Result<Decoded<'a, &'a str>, ProtoError> {
+        let Decoded { value, next } = <&[u8]>::decode(bytes)?;
+        let value = str::from_utf8(value)
+            .map_err(|_| ProtoError::InvalidPacket("invalid UTF-8 in direct-tcpip address"))?;
+        // Length-prefixed SSH strings can carry NUL even in valid UTF-8.
+        // A C resolver treats that byte as the end of the name.
+        if value.as_bytes().contains(&0) {
+            return Err(ProtoError::InvalidPacket("NUL in direct-tcpip address"));
+        }
+        Ok(Decoded { value, next })
     }
 }
 
