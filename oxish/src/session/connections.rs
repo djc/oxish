@@ -1,11 +1,16 @@
 use core::{
-    fmt, mem, str,
+    fmt,
+    future::Future,
+    mem,
+    pin::Pin,
+    str,
     task::{Context, Poll},
     time::Duration,
 };
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, VecDeque, btree_map::Entry},
+    io,
     time::Instant,
 };
 
@@ -15,9 +20,10 @@ use proto::{
     channels::{
         ChannelClose, ChannelData, ChannelEof, ChannelOpen, ChannelOpenConfirmation,
         ChannelOpenFailure, ChannelRequest, ChannelRequestFailure, ChannelRequestSuccess,
-        ChannelRequestType, ChannelType, ChannelWindowAdjust, PtyReq,
+        ChannelRequestType, ChannelType, ChannelWindowAdjust, DirectTcpip, PtyReq,
     },
 };
+use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
 use crate::{Error, platform::Terminal};
@@ -34,16 +40,34 @@ impl Channels {
         open: ChannelOpen<'_>,
         write: &mut WriteState,
     ) -> Result<(), Error> {
-        if open.r#type != ChannelType::Session {
-            write.encode(&ChannelOpenFailure::unknown_type(open.sender_channel))?;
-            return Ok(());
-        }
+        let kind = match open.r#type {
+            ChannelType::Session => ChannelKind::Session(Box::default()),
+            ChannelType::DirectTcpip(destination) => {
+                if !TcpConnection::valid_destination(&destination, open.maximum_packet_size) {
+                    write.encode(&ChannelOpenFailure::administratively_prohibited(
+                        open.sender_channel,
+                        "invalid TCP destination or channel parameters",
+                    ))?;
+                    return Ok(());
+                }
+                let host = destination.host.to_owned();
+                let port = destination.port as u16;
+                ChannelKind::Tcp(TcpConnection::Connecting(Box::pin(async move {
+                    tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
+                        .await
+                        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+                })))
+            }
+            _ => {
+                write.encode(&ChannelOpenFailure::unknown_type(open.sender_channel))?;
+                return Ok(());
+            }
+        };
 
         if self.channels.len() + 1 >= MAX_OPEN_CHANNELS_PER_SESSION {
             write.encode(&ChannelOpenFailure::resource_shortage(open.sender_channel))?;
             return Ok(());
         }
-
         let local_id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         let entry = match self.channels.entry(local_id) {
@@ -62,10 +86,12 @@ impl Channels {
                 maximum_packet_size: open.maximum_packet_size,
                 close_sent: false,
             },
-            session: SessionChannel::default(),
+            kind,
         });
 
-        write.encode(&channel.confirmation(local_id))?;
+        if matches!(channel.kind, ChannelKind::Session(_)) {
+            write.encode(&channel.confirmation(local_id))?;
+        }
         Ok(())
     }
 
@@ -80,19 +106,25 @@ impl Channels {
             return Err(ProtoError::InvalidPacket("channel request for unknown channel ID").into());
         };
 
+        let ChannelKind::Session(session) = &mut channel.kind else {
+            if request.want_reply && !channel.flow.close_sent {
+                write.encode(&channel.failure())?;
+            }
+            return Ok(());
+        };
+
         match request.r#type {
             ChannelRequestType::PtyReq(pty_req) => {
-                channel.session.terminal = Some(TerminalState::Requested(pty_req.into_owned()));
+                session.terminal = Some(TerminalState::Requested(pty_req.into_owned()));
             }
             ChannelRequestType::Env(env) => {
                 const ALLOW_ENV: &[&str] = &["TZ", "LANG"];
                 match ALLOW_ENV.contains(&env.name) || env.name.starts_with("LC_") {
-                    true if channel.session.env.len() < MAX_ENV_VARIABLE_COUNT
+                    true if session.env.len() < MAX_ENV_VARIABLE_COUNT
                         && env.name.len() <= MAX_ENV_VARIABLE_NAME_LEN
                         && env.value.len() <= MAX_ENV_VARIABLE_VALUE_LEN =>
                     {
-                        channel
-                            .session
+                        session
                             .env
                             .push((env.name.to_owned(), env.value.to_owned()))
                     }
@@ -106,8 +138,7 @@ impl Channels {
                 }
             }
             ChannelRequestType::Shell => {
-                let Some(TerminalState::Requested(pty_req)) = channel.session.terminal.take()
-                else {
+                let Some(TerminalState::Requested(pty_req)) = session.terminal.take() else {
                     return Err(
                         ProtoError::InvalidPacket("shell request without prior pty-req").into(),
                     );
@@ -130,10 +161,10 @@ impl Channels {
                     return Ok(());
                 };
 
-                let pty_req = match channel.session.terminal.take() {
+                let pty_req = match session.terminal.take() {
                     Some(TerminalState::Requested(pty_req)) => pty_req,
                     state => {
-                        channel.session.terminal = state;
+                        session.terminal = state;
                         // TODO: support non-PTY exec channel also
                         warn!(channel_id = %request.recipient_channel, "refusing exec request without pending pty-req");
                         if request.want_reply {
@@ -147,8 +178,7 @@ impl Channels {
                     Some(command) => {
                         info!(channel_id = %request.recipient_channel, command, "running forced command from authorized key");
                         // Clients cannot set this themselves, see `ALLOW_ENV`
-                        channel
-                            .session
+                        session
                             .env
                             .push((ORIGINAL_COMMAND_ENV.to_owned(), requested.to_owned()));
                         command
@@ -158,7 +188,7 @@ impl Channels {
 
                 channel.start_terminal(Some(command), &pty_req, write)?;
             }
-            ChannelRequestType::WindowChange(window_change) => match &channel.session.terminal {
+            ChannelRequestType::WindowChange(window_change) => match &session.terminal {
                 Some(TerminalState::Running(terminal)) => terminal.resize(&window_change)?,
                 _ => warn!("window-change request without running terminal"),
             },
@@ -232,6 +262,35 @@ impl Channels {
             ));
         };
 
+        if let ChannelKind::Tcp(tcp) = &mut channel.kind {
+            if channel.flow.close_sent {
+                return Ok(None);
+            }
+            let TcpConnection::Connected(forward) = tcp else {
+                return Err(ProtoError::InvalidPacket("TCP channel is not open"));
+            };
+            if data.data.len() > (MAX_PACKET_LEN - 64) as usize {
+                return Err(ProtoError::InvalidPacket(
+                    "channel data exceeds maximum packet size",
+                ));
+            }
+            let Some(window) = channel
+                .flow
+                .receive_window
+                .checked_sub(data.data.len() as u32)
+            else {
+                return Err(ProtoError::InvalidPacket(
+                    "channel data exceeds receive window",
+                ));
+            };
+            forward.pending.extend(data.data.iter().copied());
+            channel.flow.receive_window = window;
+            return Ok(None);
+        }
+        let ChannelKind::Session(session) = &mut channel.kind else {
+            return Err(ProtoError::InvalidPacket("invalid channel type"));
+        };
+
         match channel
             .flow
             .receive_window
@@ -256,7 +315,7 @@ impl Channels {
         }
 
         debug!(len = %data.data.len(), "received channel data");
-        Ok(match &mut channel.session.terminal {
+        Ok(match &mut session.terminal {
             Some(TerminalState::Running(terminal)) => Some((terminal, &data.data)),
             _ => None,
         })
@@ -283,18 +342,27 @@ impl Channels {
             return Ok(());
         };
 
-        // Reply with our own close if we haven't sent one already.
-        if !channel.flow.close_sent {
-            channel.flow.close_sent = true;
-            write.encode(&ChannelClose {
-                recipient_channel: channel.flow.remote_id,
-            })?;
+        if let ChannelKind::Tcp(tcp) = &mut channel.kind {
+            if matches!(
+                tcp.receive_close(&mut channel.flow, write)?,
+                ChannelProgress::Remove
+            ) {
+                self.channels.remove(&close.recipient_channel);
+            }
+            return Ok(());
         }
+
+        // Reply with our own close if we haven't sent one already.
+        channel.flow.send_close(write)?;
+
+        let ChannelKind::Session(session) = &mut channel.kind else {
+            return Ok(());
+        };
 
         // The client is no longer listening for output or exit status. Kill the shell,
         // but keep the channel around so the polling loop can reap the process before
         // the channel is dropped.
-        match channel.session.terminal.take() {
+        match session.terminal.take() {
             Some(
                 TerminalState::Running(mut terminal)
                 | TerminalState::Exiting {
@@ -304,12 +372,12 @@ impl Channels {
             ) => {
                 debug!(channel_id = %close.recipient_channel, "received channel close from client; killing shell");
                 terminal.start_kill();
-                channel.session.terminal = Some(TerminalState::Reaping {
+                session.terminal = Some(TerminalState::Reaping {
                     terminal,
                     deadline: Instant::now() + EXIT_GRACE_PERIOD,
                 });
             }
-            state @ Some(TerminalState::Reaping { .. }) => channel.session.terminal = state,
+            state @ Some(TerminalState::Reaping { .. }) => session.terminal = state,
             Some(
                 TerminalState::Requested(_) | TerminalState::Exited(_) | TerminalState::Closing,
             )
@@ -329,9 +397,15 @@ impl Channels {
     ) -> Poll<Result<(), Error>> {
         let mut remove = None;
         for (&local_id, channel) in &mut self.channels {
-            let progress = channel
-                .session
-                .poll_io(local_id, &mut channel.flow, write, cx);
+            let mut confirmation = channel.confirmation(local_id);
+            let progress = match &mut channel.kind {
+                ChannelKind::Session(session) => {
+                    session.poll_io(local_id, &mut channel.flow, write, cx)
+                }
+                ChannelKind::Tcp(tcp) => {
+                    tcp.poll_io(local_id, &mut confirmation, &mut channel.flow, write, cx)
+                }
+            };
             match progress {
                 Poll::Ready(Ok(ChannelProgress::Keep)) => return Poll::Ready(Ok(())),
                 Poll::Ready(Ok(ChannelProgress::Remove)) => {
@@ -353,7 +427,7 @@ impl Channels {
 #[derive(Debug)]
 pub(crate) struct Channel {
     flow: ChannelFlow,
-    session: SessionChannel,
+    kind: ChannelKind,
 }
 
 #[derive(Debug)]
@@ -363,6 +437,18 @@ struct ChannelFlow {
     receive_window: u32,
     maximum_packet_size: u32,
     close_sent: bool,
+}
+
+impl ChannelFlow {
+    fn send_close(&mut self, write: &mut WriteState) -> Result<(), ProtoError> {
+        if !self.close_sent {
+            write.encode(&ChannelClose {
+                recipient_channel: self.remote_id,
+            })?;
+            self.close_sent = true;
+        }
+        Ok(())
+    }
 }
 
 impl Channel {
@@ -384,10 +470,13 @@ impl Channel {
         pty_req: &PtyReq<'_>,
         write: &mut WriteState,
     ) -> Result<(), Error> {
-        self.session.terminal = Some(TerminalState::Running(Terminal::spawn(
+        let ChannelKind::Session(session) = &mut self.kind else {
+            return Err(Error::InvalidState("terminal requested on TCP channel"));
+        };
+        session.terminal = Some(TerminalState::Running(Terminal::spawn(
             command,
             pty_req,
-            &self.session.env,
+            &session.env,
         )?));
 
         self.flow.receive_window = INITIAL_WINDOW_SIZE;
@@ -411,9 +500,92 @@ impl Channel {
     }
 }
 
+enum ChannelKind {
+    Session(Box<SessionChannel>),
+    Tcp(TcpConnection),
+}
+
+enum TcpConnection {
+    Connecting(Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>>),
+    Connected(TcpForward<TcpStream>),
+}
+
+impl TcpConnection {
+    fn valid_destination(destination: &DirectTcpip<'_>, maximum_packet_size: u32) -> bool {
+        !destination.host.is_empty()
+            && destination.port <= u16::MAX as u32
+            && destination.originator_port <= u16::MAX as u32
+            && maximum_packet_size != 0
+    }
+
+    fn receive_close(
+        &mut self,
+        flow: &mut ChannelFlow,
+        write: &mut WriteState,
+    ) -> Result<ChannelProgress, Error> {
+        match self {
+            Self::Connecting(_) => {
+                Err(ProtoError::InvalidPacket("channel close before confirmation").into())
+            }
+            Self::Connected(_) => {
+                flow.send_close(write)?;
+                Ok(ChannelProgress::Remove)
+            }
+        }
+    }
+
+    fn poll_io(
+        &mut self,
+        local_id: u32,
+        confirmation: &mut ChannelOpenConfirmation,
+        flow: &mut ChannelFlow,
+        write: &mut WriteState,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<ChannelProgress, Error>> {
+        match self {
+            Self::Connecting(future) => match future.as_mut().poll(cx) {
+                Poll::Ready(Ok(stream)) => {
+                    *self = Self::Connected(TcpForward {
+                        _stream: stream,
+                        pending: VecDeque::new(),
+                    });
+                    flow.receive_window = TCP_RECEIVE_WINDOW;
+                    confirmation.initial_window_size = TCP_RECEIVE_WINDOW;
+                    write.encode(confirmation)?;
+                    Poll::Ready(Ok(ChannelProgress::Keep))
+                }
+                Poll::Ready(Err(error)) => {
+                    debug!(channel = local_id, %error, "TCP connection failed");
+                    write.encode(&ChannelOpenFailure::destination_failed(
+                        confirmation.recipient_channel,
+                    ))?;
+                    Poll::Ready(Ok(ChannelProgress::Remove))
+                }
+                Poll::Pending => Poll::Pending,
+            },
+            Self::Connected(_) => Poll::Pending,
+        }
+    }
+}
+
+struct TcpForward<T> {
+    _stream: T,
+    pending: VecDeque<u8>,
+}
+
 enum ChannelProgress {
     Keep,
     Remove,
+}
+
+impl fmt::Debug for ChannelKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Session(session) => f.debug_tuple("Session").field(session).finish(),
+            Self::Tcp(TcpConnection::Connecting(_)) => f.write_str("Tcp(Connecting)"),
+            Self::Tcp(TcpConnection::Connected(_)) => f.write_str("Tcp(Connected)"),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -645,6 +817,9 @@ impl<'a> TryFrom<IncomingPacket<'a>> for IncomingChannelMessage<'a> {
         }
     }
 }
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const TCP_RECEIVE_WINDOW: u32 = 64 * 1024;
 
 const INITIAL_WINDOW_SIZE: u32 = 16 * MAX_PACKET_LEN;
 /// How long to wait for a shell to become reapable after its PTY reports EOF

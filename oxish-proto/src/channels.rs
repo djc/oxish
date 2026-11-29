@@ -177,7 +177,27 @@ pub struct ChannelOpenFailure<'a> {
     description: &'a str,
 }
 
+impl<'a> ChannelOpenFailure<'a> {
+    /// Failure response when a channel open is administratively prohibited.
+    pub fn administratively_prohibited(recipient_channel: u32, description: &'a str) -> Self {
+        Self {
+            recipient_channel,
+            reason_code: ChannelOpenFailureReason::AdministrativelyProhibited,
+            description,
+        }
+    }
+}
+
 impl ChannelOpenFailure<'static> {
+    /// Failure response when a destination connection fails.
+    pub fn destination_failed(recipient_channel: u32) -> Self {
+        Self {
+            recipient_channel,
+            reason_code: ChannelOpenFailureReason::ConnectFailed,
+            description: "connection failed",
+        }
+    }
+
     /// Failure response when no channel slot is available.
     pub fn resource_shortage(recipient_channel: u32) -> Self {
         Self {
@@ -210,7 +230,7 @@ impl ChannelOpenFailure<'static> {
         Self {
             recipient_channel,
             reason_code: ChannelOpenFailureReason::UnknownChannelType,
-            description: "only 'session' channel type is supported",
+            description: "unsupported channel type",
         }
     }
 }
