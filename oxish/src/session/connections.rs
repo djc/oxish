@@ -56,13 +56,14 @@ impl Channels {
         };
 
         let channel = entry.insert(Channel {
-            remote_id: open.sender_channel,
-            send_window: open.initial_window_size,
-            receive_window: 0,
-            maximum_packet_size: open.maximum_packet_size,
-            env: Vec::new(),
-            terminal: None,
-            close_sent: false,
+            flow: ChannelFlow {
+                remote_id: open.sender_channel,
+                send_window: open.initial_window_size,
+                receive_window: 0,
+                maximum_packet_size: open.maximum_packet_size,
+                close_sent: false,
+            },
+            session: SessionChannel::default(),
         });
 
         write.encode(&channel.confirmation(local_id))?;
@@ -82,16 +83,17 @@ impl Channels {
 
         match request.r#type {
             ChannelRequestType::PtyReq(pty_req) => {
-                channel.terminal = Some(TerminalState::Requested(pty_req.into_owned()));
+                channel.session.terminal = Some(TerminalState::Requested(pty_req.into_owned()));
             }
             ChannelRequestType::Env(env) => {
                 const ALLOW_ENV: &[&str] = &["TZ", "LANG"];
                 match ALLOW_ENV.contains(&env.name) || env.name.starts_with("LC_") {
-                    true if channel.env.len() < MAX_ENV_VARIABLE_COUNT
+                    true if channel.session.env.len() < MAX_ENV_VARIABLE_COUNT
                         && env.name.len() <= MAX_ENV_VARIABLE_NAME_LEN
                         && env.value.len() <= MAX_ENV_VARIABLE_VALUE_LEN =>
                     {
                         channel
+                            .session
                             .env
                             .push((env.name.to_owned(), env.value.to_owned()))
                     }
@@ -105,7 +107,8 @@ impl Channels {
                 }
             }
             ChannelRequestType::Shell => {
-                let Some(TerminalState::Requested(pty_req)) = channel.terminal.take() else {
+                let Some(TerminalState::Requested(pty_req)) = channel.session.terminal.take()
+                else {
                     return Err(
                         ProtoError::InvalidPacket("shell request without prior pty-req").into(),
                     );
@@ -128,10 +131,10 @@ impl Channels {
                     return Ok(());
                 };
 
-                let pty_req = match channel.terminal.take() {
+                let pty_req = match channel.session.terminal.take() {
                     Some(TerminalState::Requested(pty_req)) => pty_req,
                     state => {
-                        channel.terminal = state;
+                        channel.session.terminal = state;
                         // TODO: support non-PTY exec channel also
                         warn!(channel_id = %request.recipient_channel, "refusing exec request without pending pty-req");
                         if request.want_reply {
@@ -146,6 +149,7 @@ impl Channels {
                         info!(channel_id = %request.recipient_channel, command, "running forced command from authorized key");
                         // Clients cannot set this themselves, see `ALLOW_ENV`
                         channel
+                            .session
                             .env
                             .push((ORIGINAL_COMMAND_ENV.to_owned(), requested.to_owned()));
                         command
@@ -155,7 +159,7 @@ impl Channels {
 
                 channel.start_terminal(Some(command), &pty_req, write)?;
             }
-            ChannelRequestType::WindowChange(window_change) => match &channel.terminal {
+            ChannelRequestType::WindowChange(window_change) => match &channel.session.terminal {
                 Some(TerminalState::Running(terminal)) => terminal.resize(&window_change)?,
                 _ => warn!("window-change request without running terminal"),
             },
@@ -191,13 +195,13 @@ impl Channels {
             return Ok(());
         };
 
-        let Some(window) = channel.send_window.checked_sub(banner.len() as u32) else {
+        let Some(window) = channel.flow.send_window.checked_sub(banner.len() as u32) else {
             return Ok(());
         };
 
-        channel.send_window = window;
+        channel.flow.send_window = window;
         write.encode(&ChannelData {
-            recipient_channel: channel.remote_id,
+            recipient_channel: channel.flow.remote_id,
             data: Cow::Borrowed(banner.as_bytes()),
         })?;
         Ok(())
@@ -210,11 +214,11 @@ impl Channels {
             ));
         };
 
-        if u32::MAX - channel.send_window < adjust.bytes_to_add {
+        if u32::MAX - channel.flow.send_window < adjust.bytes_to_add {
             debug!(channel_id = %adjust.recipient_channel, "window adjust would overflow; capping");
         }
 
-        channel.send_window = channel.send_window.saturating_add(adjust.bytes_to_add);
+        channel.flow.send_window = channel.flow.send_window.saturating_add(adjust.bytes_to_add);
         Ok(())
     }
 
@@ -229,8 +233,12 @@ impl Channels {
             ));
         };
 
-        match channel.receive_window.checked_sub(data.data.len() as u32) {
-            Some(window) => channel.receive_window = window,
+        match channel
+            .flow
+            .receive_window
+            .checked_sub(data.data.len() as u32)
+        {
+            Some(window) => channel.flow.receive_window = window,
             None => {
                 return Err(ProtoError::InvalidPacket(
                     "channel data exceeds receive window",
@@ -238,18 +246,18 @@ impl Channels {
             }
         }
 
-        if channel.receive_window < INITIAL_WINDOW_SIZE / 2 {
+        if channel.flow.receive_window < INITIAL_WINDOW_SIZE / 2 {
             debug!(channel_id = %data.recipient_channel, "receive window low; sending window adjust");
-            let bytes_to_add = INITIAL_WINDOW_SIZE - channel.receive_window;
-            channel.receive_window = INITIAL_WINDOW_SIZE;
+            let bytes_to_add = INITIAL_WINDOW_SIZE - channel.flow.receive_window;
+            channel.flow.receive_window = INITIAL_WINDOW_SIZE;
             write.encode(&ChannelWindowAdjust {
-                recipient_channel: channel.remote_id,
+                recipient_channel: channel.flow.remote_id,
                 bytes_to_add,
             })?;
         }
 
         debug!(len = %data.data.len(), "received channel data");
-        Ok(match &mut channel.terminal {
+        Ok(match &mut channel.session.terminal {
             Some(TerminalState::Running(terminal)) => Some((terminal, &data.data)),
             _ => None,
         })
@@ -277,17 +285,17 @@ impl Channels {
         };
 
         // Reply with our own close if we haven't sent one already.
-        if !channel.close_sent {
-            channel.close_sent = true;
+        if !channel.flow.close_sent {
+            channel.flow.close_sent = true;
             write.encode(&ChannelClose {
-                recipient_channel: channel.remote_id,
+                recipient_channel: channel.flow.remote_id,
             })?;
         }
 
         // The client is no longer listening for output or exit status. Kill the shell,
         // but keep the channel around so the polling loop can reap the process before
         // the channel is dropped.
-        match channel.terminal.take() {
+        match channel.session.terminal.take() {
             Some(
                 TerminalState::Running(mut terminal)
                 | TerminalState::Exiting {
@@ -297,12 +305,12 @@ impl Channels {
             ) => {
                 debug!(channel_id = %close.recipient_channel, "received channel close from client; killing shell");
                 terminal.start_kill();
-                channel.terminal = Some(TerminalState::Reaping {
+                channel.session.terminal = Some(TerminalState::Reaping {
                     terminal,
                     deadline: Instant::now() + EXIT_GRACE_PERIOD,
                 });
             }
-            state @ Some(TerminalState::Reaping { .. }) => channel.terminal = state,
+            state @ Some(TerminalState::Reaping { .. }) => channel.session.terminal = state,
             Some(
                 TerminalState::Requested(_) | TerminalState::Exited(_) | TerminalState::Closing,
             )
@@ -321,166 +329,47 @@ impl Channels {
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Error>> {
         let mut remove = None;
-        'channels: for (&local_id, channel) in &mut self.channels {
-            let Some(state) = &mut channel.terminal else {
-                continue;
-            };
-
-            let terminal = loop {
-                match state {
-                    TerminalState::Running(terminal) => break terminal,
-                    TerminalState::Requested(_) => continue 'channels,
-                    TerminalState::Exiting { terminal, deadline } => match terminal.poll_wait(cx) {
-                        Poll::Ready(Ok(status)) => {
-                            *state = match status.code() {
-                                Some(code) => TerminalState::Exited(code as u32),
-                                None => TerminalState::Closing,
-                            };
-                        }
-                        Poll::Ready(Err(error)) => {
-                            warn!(%error, "error waiting for shell to exit");
-                            *state = TerminalState::Closing;
-                        }
-                        // No waker is registered for the deadline, so an expired
-                        // grace period is only noticed on the next poll (driven by
-                        // connection traffic).
-                        Poll::Pending if Instant::now() < *deadline => continue 'channels,
-                        Poll::Pending => {
-                            warn!(
-                                channel = local_id,
-                                "shell did not exit after PTY EOF; killing"
-                            );
-                            // Stay in `Exiting`: once the kill takes effect the shell
-                            // becomes reapable and the `Poll::Ready` arms above reap it
-                            // and forward its (signal) status.
-                            terminal.start_kill();
-                            continue 'channels;
-                        }
-                    },
-                    TerminalState::Exited(status) => {
-                        let request = ChannelRequest {
-                            recipient_channel: channel.remote_id,
-                            r#type: ChannelRequestType::ExitStatus(*status),
-                            want_reply: false,
-                        };
-
-                        *state = TerminalState::Closing;
-                        if !channel.close_sent {
-                            write.encode(&request)?;
-                            return Poll::Ready(Ok(()));
-                        }
-                    }
-                    TerminalState::Reaping { terminal, deadline } => match terminal.poll_wait(cx) {
-                        Poll::Ready(result) => {
-                            match result {
-                                Ok(_) => {
-                                    debug!(
-                                        channel = local_id,
-                                        "reaped killed shell; removing channel"
-                                    )
-                                }
-                                Err(error) => {
-                                    warn!(%error, "error reaping killed shell; removing channel")
-                                }
-                            }
-                            remove = Some(local_id);
-                            break 'channels;
-                        }
-                        // See `Exiting`: the deadline has no waker of its own.
-                        Poll::Pending if Instant::now() < *deadline => continue 'channels,
-                        Poll::Pending => {
-                            warn!(
-                                channel = local_id,
-                                "killed shell did not exit; removing channel"
-                            );
-                            remove = Some(local_id);
-                            break 'channels;
-                        }
-                    },
-                    TerminalState::Closing => {
-                        if channel.close_sent {
-                            continue 'channels;
-                        }
-
-                        channel.close_sent = true;
-                        write.encode(&ChannelClose {
-                            recipient_channel: channel.remote_id,
-                        })?;
-                        return Poll::Ready(Ok(()));
-                    }
+        for (&local_id, channel) in &mut self.channels {
+            let progress = channel
+                .session
+                .poll_io(local_id, &mut channel.flow, write, cx);
+            match progress {
+                Poll::Ready(Ok(ChannelProgress::Keep)) => return Poll::Ready(Ok(())),
+                Poll::Ready(Ok(ChannelProgress::Remove)) => {
+                    remove = Some(local_id);
+                    break;
                 }
-            };
-
-            let mut buf = [0u8; 4096];
-            let limit = Ord::min(channel.maximum_packet_size, channel.send_window) as usize;
-            let writable = match limit {
-                0 => continue,
-                _ if limit < buf.len() => &mut buf[..limit],
-                _ => &mut buf,
-            };
-
-            match terminal.poll_read(writable, cx) {
-                // The PTY can report EOF slightly before the shell becomes reapable, so
-                // hold the channel open until the shell has been waited on; its exit
-                // status must reach the client before the channel close. PTY EOF only
-                // means all user fds were closed, not that the shell exited, so bound
-                // the wait with a grace period after which the shell is killed.
-                Poll::Ready(Ok(0)) => {
-                    if let TerminalState::Running(terminal) =
-                        mem::replace(state, TerminalState::Closing)
-                    {
-                        *state = TerminalState::Exiting {
-                            terminal,
-                            deadline: Instant::now() + EXIT_GRACE_PERIOD,
-                        };
-                    }
-
-                    write.encode(&ChannelEof {
-                        recipient_channel: channel.remote_id,
-                    })?;
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Ready(Err(error)) => {
-                    terminal.start_kill();
-                    warn!(%error, "error reading from terminal");
-                    return Poll::Ready(Err(error.into()));
-                }
-                Poll::Ready(Ok(n)) => {
-                    channel.send_window = channel.send_window.saturating_sub(n as u32);
-                    write.encode(&ChannelData {
-                        recipient_channel: channel.remote_id,
-                        data: Cow::Borrowed(&buf[..n]),
-                    })?;
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Pending => continue,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => {}
             }
         }
-
         if let Some(local_id) = remove {
             self.channels.remove(&local_id);
             return Poll::Ready(Ok(()));
         }
-
         Poll::Pending
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct Channel {
+    flow: ChannelFlow,
+    session: SessionChannel,
+}
+
+#[derive(Debug)]
+struct ChannelFlow {
     remote_id: u32,
     send_window: u32,
     receive_window: u32,
     maximum_packet_size: u32,
-    env: Vec<(String, String)>,
-    terminal: Option<TerminalState>,
     close_sent: bool,
 }
 
 impl Channel {
     fn confirmation(&self, local_id: u32) -> ChannelOpenConfirmation {
         ChannelOpenConfirmation {
-            recipient_channel: self.remote_id,
+            recipient_channel: self.flow.remote_id,
             sender_channel: local_id,
             initial_window_size: 0,
             maximum_packet_size: MAX_PACKET_LEN - 64, // Leave some room for packet overhead
@@ -496,13 +385,15 @@ impl Channel {
         pty_req: &PtyReq<'_>,
         write: &mut WriteState,
     ) -> Result<(), Error> {
-        self.terminal = Some(TerminalState::Running(Terminal::spawn(
-            command, pty_req, &self.env,
+        self.session.terminal = Some(TerminalState::Running(Terminal::spawn(
+            command,
+            pty_req,
+            &self.session.env,
         )?));
 
-        self.receive_window = INITIAL_WINDOW_SIZE;
+        self.flow.receive_window = INITIAL_WINDOW_SIZE;
         write.encode(&ChannelWindowAdjust {
-            recipient_channel: self.remote_id,
+            recipient_channel: self.flow.remote_id,
             bytes_to_add: INITIAL_WINDOW_SIZE,
         })?;
         Ok(())
@@ -510,13 +401,163 @@ impl Channel {
 
     fn success(&self) -> ChannelRequestSuccess {
         ChannelRequestSuccess {
-            recipient_channel: self.remote_id,
+            recipient_channel: self.flow.remote_id,
         }
     }
 
     fn failure(&self) -> ChannelRequestFailure {
         ChannelRequestFailure {
-            recipient_channel: self.remote_id,
+            recipient_channel: self.flow.remote_id,
+        }
+    }
+}
+
+enum ChannelProgress {
+    Keep,
+    Remove,
+}
+
+#[derive(Debug, Default)]
+struct SessionChannel {
+    env: Vec<(String, String)>,
+    terminal: Option<TerminalState>,
+}
+
+impl SessionChannel {
+    fn poll_io(
+        &mut self,
+        local_id: u32,
+        flow: &mut ChannelFlow,
+        write: &mut WriteState,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<ChannelProgress, Error>> {
+        let Some(state) = &mut self.terminal else {
+            return Poll::Pending;
+        };
+
+        let terminal = loop {
+            match state {
+                TerminalState::Running(terminal) => break terminal,
+                TerminalState::Requested(_) => return Poll::Pending,
+                TerminalState::Exiting { terminal, deadline } => match terminal.poll_wait(cx) {
+                    Poll::Ready(Ok(status)) => {
+                        *state = match status.code() {
+                            Some(code) => TerminalState::Exited(code as u32),
+                            None => TerminalState::Closing,
+                        };
+                    }
+                    Poll::Ready(Err(error)) => {
+                        warn!(%error, "error waiting for shell to exit");
+                        *state = TerminalState::Closing;
+                    }
+                    // No waker is registered for the deadline, so an expired
+                    // grace period is only noticed on the next poll (driven by
+                    // connection traffic).
+                    Poll::Pending if Instant::now() < *deadline => return Poll::Pending,
+                    Poll::Pending => {
+                        warn!(
+                            channel = local_id,
+                            "shell did not exit after PTY EOF; killing"
+                        );
+                        // Stay in `Exiting`: once the kill takes effect the shell
+                        // becomes reapable and the `Poll::Ready` arms above reap it
+                        // and forward its (signal) status.
+                        terminal.start_kill();
+                        return Poll::Pending;
+                    }
+                },
+                TerminalState::Exited(status) => {
+                    let request = ChannelRequest {
+                        recipient_channel: flow.remote_id,
+                        r#type: ChannelRequestType::ExitStatus(*status),
+                        want_reply: false,
+                    };
+
+                    *state = TerminalState::Closing;
+                    if !flow.close_sent {
+                        write.encode(&request)?;
+                        return Poll::Ready(Ok(ChannelProgress::Keep));
+                    }
+                }
+                TerminalState::Reaping { terminal, deadline } => match terminal.poll_wait(cx) {
+                    Poll::Ready(result) => {
+                        match result {
+                            Ok(_) => {
+                                debug!(channel = local_id, "reaped killed shell; removing channel")
+                            }
+                            Err(error) => {
+                                warn!(%error, "error reaping killed shell; removing channel")
+                            }
+                        }
+                        return Poll::Ready(Ok(ChannelProgress::Remove));
+                    }
+                    // See `Exiting`: the deadline has no waker of its own.
+                    Poll::Pending if Instant::now() < *deadline => return Poll::Pending,
+                    Poll::Pending => {
+                        warn!(
+                            channel = local_id,
+                            "killed shell did not exit; removing channel"
+                        );
+                        return Poll::Ready(Ok(ChannelProgress::Remove));
+                    }
+                },
+                TerminalState::Closing => {
+                    if flow.close_sent {
+                        return Poll::Pending;
+                    }
+
+                    flow.close_sent = true;
+                    write.encode(&ChannelClose {
+                        recipient_channel: flow.remote_id,
+                    })?;
+                    return Poll::Ready(Ok(ChannelProgress::Keep));
+                }
+            }
+        };
+
+        let mut buf = [0u8; 4096];
+        let limit = Ord::min(flow.maximum_packet_size, flow.send_window) as usize;
+        let writable = match limit {
+            0 => return Poll::Pending,
+            _ if limit < buf.len() => &mut buf[..limit],
+            _ => &mut buf,
+        };
+
+        match terminal.poll_read(writable, cx) {
+            // The PTY can report EOF slightly before the shell becomes reapable, so
+            // hold the channel open until the shell has been waited on; its exit
+            // status must reach the client before the channel close. PTY EOF only
+            // means all user fds were closed, not that the shell exited, so bound
+            // the wait with a grace period after which the shell is killed.
+            Poll::Ready(Ok(0)) => {
+                if let TerminalState::Running(terminal) =
+                    mem::replace(state, TerminalState::Closing)
+                {
+                    *state = TerminalState::Exiting {
+                        terminal,
+                        deadline: Instant::now() + EXIT_GRACE_PERIOD,
+                    };
+                }
+
+                write.encode(&ChannelEof {
+                    recipient_channel: flow.remote_id,
+                })?;
+                Poll::Ready(Ok(ChannelProgress::Keep))
+            }
+            Poll::Ready(Err(error)) => {
+                terminal.start_kill();
+                warn!(%error, "error reading from terminal");
+                Poll::Ready(Err(error.into()))
+            }
+            Poll::Ready(Ok(n)) => {
+                flow.send_window = flow.send_window.saturating_sub(n as u32);
+                write.encode(&ChannelData {
+                    recipient_channel: flow.remote_id,
+                    data: Cow::Borrowed(&buf[..n]),
+                })?;
+                Poll::Ready(Ok(ChannelProgress::Keep))
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
