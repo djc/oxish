@@ -110,7 +110,11 @@ impl Channels {
         };
 
         let ChannelKind::Session(session) = &mut channel.kind else {
-            if request.want_reply && !channel.flow.close_sent {
+            let client_close = matches!(
+                &channel.kind,
+                ChannelKind::Tcp(TcpConnection::Connected(forward)) if forward.client_close
+            );
+            if request.want_reply && !channel.flow.close_sent && !client_close {
                 write.encode(&channel.failure())?;
             }
             return Ok(());
@@ -272,6 +276,9 @@ impl Channels {
             let TcpConnection::Connected(forward) = tcp else {
                 return Err(ProtoError::InvalidPacket("TCP channel is not open"));
             };
+            if forward.client_close {
+                return Ok(None);
+            }
             if forward.write_state != TcpWriteState::Open {
                 return Err(ProtoError::InvalidPacket("channel data after EOF"));
             }
@@ -546,6 +553,10 @@ impl TcpConnection {
             Self::Connecting(_) => {
                 Err(ProtoError::InvalidPacket("channel close before confirmation").into())
             }
+            Self::Connected(forward) if !forward.pending.is_empty() => {
+                forward.client_close = true;
+                Ok(ChannelProgress::Keep)
+            }
             Self::Connected(_) | Self::Closed => {
                 flow.send_close(write)?;
                 Ok(ChannelProgress::Remove)
@@ -569,6 +580,7 @@ impl TcpConnection {
                         pending: VecDeque::new(),
                         tcp_eof: false,
                         write_state: TcpWriteState::Open,
+                        client_close: false,
                     });
                     flow.receive_window = TCP_RECEIVE_WINDOW;
                     confirmation.initial_window_size = TCP_RECEIVE_WINDOW;
@@ -587,9 +599,14 @@ impl TcpConnection {
             Self::Connected(forward) => match forward.poll_io(flow, write, cx) {
                 Poll::Ready(Err(Error::Io(error))) => {
                     debug!(channel = local_id, %error, "TCP socket I/O failed");
+                    let client_close = forward.client_close;
                     flow.send_close(write)?;
                     *self = Self::Closed;
-                    Poll::Ready(Ok(ChannelProgress::Keep))
+                    Poll::Ready(Ok(if client_close {
+                        ChannelProgress::Remove
+                    } else {
+                        ChannelProgress::Keep
+                    }))
                 }
                 Poll::Ready(Ok(ChannelProgress::Keep))
                     if forward.tcp_eof && forward.write_state == TcpWriteState::Shutdown =>
@@ -610,6 +627,7 @@ struct TcpForward<T> {
     pending: VecDeque<u8>,
     tcp_eof: bool,
     write_state: TcpWriteState,
+    client_close: bool,
 }
 
 #[derive(PartialEq)]
@@ -627,6 +645,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> TcpForward<T> {
         cx: &mut Context<'_>,
     ) -> Poll<Result<ChannelProgress, Error>> {
         let written = self.poll_write(flow, write, cx)?;
+        if self.client_close {
+            if !self.pending.is_empty() {
+                return written.map(Ok);
+            }
+            flow.send_close(write)?;
+            return Poll::Ready(Ok(ChannelProgress::Remove));
+        }
         let read = self.poll_read(flow, write, cx)?;
         if written.is_ready() || read.is_ready() {
             Poll::Ready(Ok(ChannelProgress::Keep))
@@ -689,12 +714,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin> TcpForward<T> {
             Poll::Ready(Err(error)) => Poll::Ready(Err(error.into())),
             Poll::Ready(Ok(count)) => {
                 self.pending.drain(..count);
-                let count = count as u32;
-                flow.receive_window += count;
-                write.encode(&ChannelWindowAdjust {
-                    recipient_channel: flow.remote_id,
-                    bytes_to_add: count,
-                })?;
+                if !self.client_close {
+                    let count = count as u32;
+                    flow.receive_window += count;
+                    write.encode(&ChannelWindowAdjust {
+                        recipient_channel: flow.remote_id,
+                        bytes_to_add: count,
+                    })?;
+                }
                 Poll::Ready(Ok(ChannelProgress::Keep))
             }
         }
