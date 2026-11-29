@@ -23,7 +23,10 @@ use proto::{
         ChannelRequestType, ChannelType, ChannelWindowAdjust, DirectTcpip, PtyReq,
     },
 };
-use tokio::{io::AsyncWrite, net::TcpStream};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpStream,
+};
 use tracing::{debug, info, warn};
 
 use crate::{Error, platform::Terminal};
@@ -564,6 +567,7 @@ impl TcpConnection {
                     *self = Self::Connected(TcpForward {
                         stream,
                         pending: VecDeque::new(),
+                        tcp_eof: false,
                         write_state: TcpWriteState::Open,
                     });
                     flow.receive_window = TCP_RECEIVE_WINDOW;
@@ -580,9 +584,16 @@ impl TcpConnection {
                 }
                 Poll::Pending => Poll::Pending,
             },
-            Self::Connected(forward) => match forward.poll_write(flow, write, cx) {
+            Self::Connected(forward) => match forward.poll_io(flow, write, cx) {
                 Poll::Ready(Err(Error::Io(error))) => {
                     debug!(channel = local_id, %error, "TCP socket I/O failed");
+                    flow.send_close(write)?;
+                    *self = Self::Closed;
+                    Poll::Ready(Ok(ChannelProgress::Keep))
+                }
+                Poll::Ready(Ok(ChannelProgress::Keep))
+                    if forward.tcp_eof && forward.write_state == TcpWriteState::Shutdown =>
+                {
                     flow.send_close(write)?;
                     *self = Self::Closed;
                     Poll::Ready(Ok(ChannelProgress::Keep))
@@ -597,6 +608,7 @@ impl TcpConnection {
 struct TcpForward<T> {
     stream: T,
     pending: VecDeque<u8>,
+    tcp_eof: bool,
     write_state: TcpWriteState,
 }
 
@@ -607,7 +619,51 @@ enum TcpWriteState {
     Shutdown,
 }
 
-impl<T: AsyncWrite + Unpin> TcpForward<T> {
+impl<T: AsyncRead + AsyncWrite + Unpin> TcpForward<T> {
+    fn poll_io(
+        &mut self,
+        flow: &mut ChannelFlow,
+        write: &mut WriteState,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<ChannelProgress, Error>> {
+        let written = self.poll_write(flow, write, cx)?;
+        let read = self.poll_read(flow, write, cx)?;
+        if written.is_ready() || read.is_ready() {
+            Poll::Ready(Ok(ChannelProgress::Keep))
+        } else {
+            Poll::Pending
+        }
+    }
+
+    fn poll_read(
+        &mut self,
+        flow: &mut ChannelFlow,
+        write: &mut WriteState,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<ChannelProgress, Error>> {
+        let limit = TCP_READ_LIMIT.min(flow.send_window.min(flow.maximum_packet_size) as usize);
+        if self.tcp_eof || limit == 0 {
+            return Poll::Pending;
+        }
+        let mut bytes = [0; TCP_READ_LIMIT];
+        let mut buffer = ReadBuf::new(&mut bytes[..limit]);
+        core::task::ready!(Pin::new(&mut self.stream).poll_read(cx, &mut buffer))?;
+        let data = buffer.filled();
+        if data.is_empty() {
+            self.tcp_eof = true;
+            write.encode(&ChannelEof {
+                recipient_channel: flow.remote_id,
+            })?;
+            return Poll::Ready(Ok(ChannelProgress::Keep));
+        }
+        write.encode(&ChannelData {
+            recipient_channel: flow.remote_id,
+            data: Cow::Borrowed(data),
+        })?;
+        flow.send_window -= data.len() as u32;
+        Poll::Ready(Ok(ChannelProgress::Keep))
+    }
+
     fn poll_write(
         &mut self,
         flow: &mut ChannelFlow,
@@ -893,6 +949,7 @@ impl<'a> TryFrom<IncomingPacket<'a>> for IncomingChannelMessage<'a> {
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const TCP_RECEIVE_WINDOW: u32 = 64 * 1024;
+const TCP_READ_LIMIT: usize = 32 * 1024;
 
 const INITIAL_WINDOW_SIZE: u32 = 16 * MAX_PACKET_LEN;
 /// How long to wait for a shell to become reapable after its PTY reports EOF
