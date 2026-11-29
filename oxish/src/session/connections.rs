@@ -23,7 +23,7 @@ use proto::{
         ChannelRequestType, ChannelType, ChannelWindowAdjust, DirectTcpip, PtyReq,
     },
 };
-use tokio::net::TcpStream;
+use tokio::{io::AsyncWrite, net::TcpStream};
 use tracing::{debug, info, warn};
 
 use crate::{Error, platform::Terminal};
@@ -269,6 +269,9 @@ impl Channels {
             let TcpConnection::Connected(forward) = tcp else {
                 return Err(ProtoError::InvalidPacket("TCP channel is not open"));
             };
+            if forward.write_state != TcpWriteState::Open {
+                return Err(ProtoError::InvalidPacket("channel data after EOF"));
+            }
             if data.data.len() > (MAX_PACKET_LEN - 64) as usize {
                 return Err(ProtoError::InvalidPacket(
                     "channel data exceeds maximum packet size",
@@ -322,11 +325,23 @@ impl Channels {
     }
 
     pub(crate) fn eof(&mut self, eof: &ChannelEof) -> Result<(), ProtoError> {
-        let Some(_) = self.channels.get_mut(&eof.recipient_channel) else {
+        let Some(channel) = self.channels.get_mut(&eof.recipient_channel) else {
             return Err(ProtoError::InvalidPacket(
                 "channel eof for unknown channel ID",
             ));
         };
+
+        match &mut channel.kind {
+            ChannelKind::Tcp(TcpConnection::Connecting(_)) => {
+                return Err(ProtoError::InvalidPacket("channel EOF before confirmation"));
+            }
+            ChannelKind::Tcp(TcpConnection::Connected(forward))
+                if forward.write_state == TcpWriteState::Open =>
+            {
+                forward.write_state = TcpWriteState::Draining;
+            }
+            _ => {}
+        }
 
         debug!(channel_id = %eof.recipient_channel, "received channel eof from client");
         Ok(())
@@ -508,6 +523,7 @@ enum ChannelKind {
 enum TcpConnection {
     Connecting(Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>>),
     Connected(TcpForward<TcpStream>),
+    Closed,
 }
 
 impl TcpConnection {
@@ -527,7 +543,7 @@ impl TcpConnection {
             Self::Connecting(_) => {
                 Err(ProtoError::InvalidPacket("channel close before confirmation").into())
             }
-            Self::Connected(_) => {
+            Self::Connected(_) | Self::Closed => {
                 flow.send_close(write)?;
                 Ok(ChannelProgress::Remove)
             }
@@ -546,8 +562,9 @@ impl TcpConnection {
             Self::Connecting(future) => match future.as_mut().poll(cx) {
                 Poll::Ready(Ok(stream)) => {
                     *self = Self::Connected(TcpForward {
-                        _stream: stream,
+                        stream,
                         pending: VecDeque::new(),
+                        write_state: TcpWriteState::Open,
                     });
                     flow.receive_window = TCP_RECEIVE_WINDOW;
                     confirmation.initial_window_size = TCP_RECEIVE_WINDOW;
@@ -563,14 +580,69 @@ impl TcpConnection {
                 }
                 Poll::Pending => Poll::Pending,
             },
-            Self::Connected(_) => Poll::Pending,
+            Self::Connected(forward) => match forward.poll_write(flow, write, cx) {
+                Poll::Ready(Err(Error::Io(error))) => {
+                    debug!(channel = local_id, %error, "TCP socket I/O failed");
+                    flow.send_close(write)?;
+                    *self = Self::Closed;
+                    Poll::Ready(Ok(ChannelProgress::Keep))
+                }
+                result => result,
+            },
+            Self::Closed => Poll::Pending,
         }
     }
 }
 
 struct TcpForward<T> {
-    _stream: T,
+    stream: T,
     pending: VecDeque<u8>,
+    write_state: TcpWriteState,
+}
+
+#[derive(PartialEq)]
+enum TcpWriteState {
+    Open,
+    Draining,
+    Shutdown,
+}
+
+impl<T: AsyncWrite + Unpin> TcpForward<T> {
+    fn poll_write(
+        &mut self,
+        flow: &mut ChannelFlow,
+        write: &mut WriteState,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<ChannelProgress, Error>> {
+        if self.pending.is_empty() {
+            if self.write_state == TcpWriteState::Draining {
+                core::task::ready!(Pin::new(&mut self.stream).poll_shutdown(cx))?;
+                self.write_state = TcpWriteState::Shutdown;
+                return Poll::Ready(Ok(ChannelProgress::Keep));
+            }
+            return Poll::Pending;
+        }
+
+        let (bytes, _) = self.pending.as_slices();
+        let bytes = &bytes[..bytes.len().min(4096)];
+        match Pin::new(&mut self.stream).poll_write(cx, bytes) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(0)) => {
+                Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero).into()))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error.into())),
+            Poll::Ready(Ok(count)) => {
+                self.pending.drain(..count);
+                let count = count as u32;
+                flow.receive_window += count;
+                write.encode(&ChannelWindowAdjust {
+                    recipient_channel: flow.remote_id,
+                    bytes_to_add: count,
+                })?;
+                Poll::Ready(Ok(ChannelProgress::Keep))
+            }
+        }
+    }
 }
 
 enum ChannelProgress {
@@ -584,6 +656,7 @@ impl fmt::Debug for ChannelKind {
             Self::Session(session) => f.debug_tuple("Session").field(session).finish(),
             Self::Tcp(TcpConnection::Connecting(_)) => f.write_str("Tcp(Connecting)"),
             Self::Tcp(TcpConnection::Connected(_)) => f.write_str("Tcp(Connected)"),
+            Self::Tcp(TcpConnection::Closed) => f.write_str("Tcp(Closed)"),
         }
     }
 }
