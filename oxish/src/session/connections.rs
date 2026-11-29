@@ -40,7 +40,7 @@ impl Channels {
         }
 
         if self.channels.len() + 1 >= MAX_OPEN_CHANNELS_PER_SESSION {
-            write.encode(&ChannelOpenFailure::connect_failed(open.sender_channel))?;
+            write.encode(&ChannelOpenFailure::resource_shortage(open.sender_channel))?;
             return Ok(());
         }
 

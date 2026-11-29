@@ -178,6 +178,15 @@ pub struct ChannelOpenFailure<'a> {
 }
 
 impl ChannelOpenFailure<'static> {
+    /// Failure response when no channel slot is available.
+    pub fn resource_shortage(recipient_channel: u32) -> Self {
+        Self {
+            recipient_channel,
+            reason_code: ChannelOpenFailureReason::ResourceShortage,
+            description: "too many open channels",
+        }
+    }
+
     /// Failure response for a channel open with too many open channels
     pub fn connect_failed(recipient_channel: u32) -> Self {
         Self {
@@ -222,7 +231,6 @@ impl Encode for ChannelOpenFailure<'_> {
     }
 }
 
-#[expect(dead_code)]
 #[repr(u32)]
 #[derive(Clone, Copy, Debug)]
 enum ChannelOpenFailureReason {
