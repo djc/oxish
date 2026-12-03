@@ -83,16 +83,16 @@ pub enum ChannelType<'a> {
     Unknown(&'a str),
 }
 
-#[doc = "The type-specific fields of an RFC 4254 `direct-tcpip` channel open."]
+/// The type-specific fields of an RFC 4254 `direct-tcpip` channel open.
 #[derive(Debug, Eq, PartialEq)]
 pub struct DirectTcpip<'a> {
-    #[doc = "The destination host as seen from the SSH server."]
+    /// The destination host as seen from the SSH server.
     pub host: &'a str,
-    #[doc = "The destination port as a wire value."]
+    /// The destination port as a wire value.
     pub port: u32,
-    #[doc = "The originator address reported by the SSH client."]
+    /// The originator address reported by the SSH client.
     pub originator_address: &'a str,
-    #[doc = "The originator port reported by the SSH client as a wire value."]
+    /// The originator port reported by the SSH client as a wire value.
     pub originator_port: u32,
 }
 

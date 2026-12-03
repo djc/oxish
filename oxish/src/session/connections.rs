@@ -422,14 +422,18 @@ impl Channels {
     ) -> Poll<Result<(), Error>> {
         let mut remove = None;
         for (&local_id, channel) in &mut self.channels {
-            let mut confirmation = channel.confirmation(local_id);
+            let mut tcp_confirmation = channel.confirmation(local_id);
             let progress = match &mut channel.kind {
                 ChannelKind::Session(session) => {
                     session.poll_io(local_id, &mut channel.flow, write, cx)
                 }
-                ChannelKind::Tcp(tcp) => {
-                    tcp.poll_io(local_id, &mut confirmation, &mut channel.flow, write, cx)
-                }
+                ChannelKind::Tcp(tcp) => tcp.poll_io(
+                    local_id,
+                    &mut tcp_confirmation,
+                    &mut channel.flow,
+                    write,
+                    cx,
+                ),
             };
             match progress {
                 Poll::Ready(Ok(ChannelProgress::Keep)) => return Poll::Ready(Ok(())),
@@ -624,9 +628,13 @@ impl TcpConnection {
 
 struct TcpForward<T> {
     stream: T,
+    /// queue of bytes to be written to TCP socket
     pending: VecDeque<u8>,
+    /// `true` when FIN packet received from the TCP socket
     tcp_eof: bool,
     write_state: TcpWriteState,
+    /// `true` when SSH_MSG_CHANNEL_CLOSE received from ssh-client
+    /// After SSH_MSG_CHANNEL_CLOSE is received, no data is sent to ssh-client
     client_close: bool,
 }
 
@@ -646,11 +654,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin> TcpForward<T> {
     ) -> Poll<Result<ChannelProgress, Error>> {
         let written = self.poll_write(flow, write, cx)?;
         if self.client_close {
-            if !self.pending.is_empty() {
-                return written.map(Ok);
+            if self.pending.is_empty() {
+                flow.send_close(write)?;
+                return Poll::Ready(Ok(ChannelProgress::Remove));
             }
-            flow.send_close(write)?;
-            return Poll::Ready(Ok(ChannelProgress::Remove));
+
+            return written.map(Ok);
         }
         let read = self.poll_read(flow, write, cx)?;
         if written.is_ready() || read.is_ready() {
@@ -683,6 +692,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> TcpForward<T> {
         }
         write.encode(&ChannelData {
             recipient_channel: flow.remote_id,
+            // TODO: How can i deduce that Cow is usable at some place ?
             data: Cow::Borrowed(data),
         })?;
         flow.send_window -= data.len() as u32;
