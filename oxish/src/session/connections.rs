@@ -14,7 +14,7 @@ use std::{
 };
 
 use proto::{
-    IncomingPacket, MAX_PACKET_LEN, MessageType, ProtoError, WriteState,
+    IncomingPacket, MAX_PACKET_LEN, MessageType, Pretty, ProtoError, WriteState,
     auth::KeyOptions,
     channels::{
         ChannelClose, ChannelData, ChannelEof, ChannelOpen, ChannelOpenConfirmation,
@@ -34,11 +34,33 @@ pub(crate) struct Channels {
 }
 
 impl Channels {
-    pub(crate) fn open(
+    /// Handle an incoming channel message, encoding any replies into `write`
+    ///
+    /// The `banner` (if any) is sent as channel data after a successful channel request.
+    pub(crate) async fn handle(
         &mut self,
-        open: ChannelOpen<'_>,
+        message: IncomingChannelMessage<'_>,
         write: &mut WriteState,
+        banner: Option<&str>,
+        options: &KeyOptions,
     ) -> Result<(), Error> {
+        debug!(message = %Pretty(&message), "handling channel message");
+        match message {
+            IncomingChannelMessage::Open(open) => self.open(open, write),
+            IncomingChannelMessage::Request(request) => {
+                self.request(request, write, banner, options)
+            }
+            IncomingChannelMessage::Data(data) => match self.data(&data, write)? {
+                Some((terminal, data)) => Ok(terminal.write(data).await?),
+                None => Ok(()),
+            },
+            IncomingChannelMessage::WindowAdjust(adjust) => Ok(self.adjust_window(&adjust)?),
+            IncomingChannelMessage::Eof(eof) => Ok(self.eof(&eof)?),
+            IncomingChannelMessage::Close(close) => self.close(&close, write),
+        }
+    }
+
+    fn open(&mut self, open: ChannelOpen<'_>, write: &mut WriteState) -> Result<(), Error> {
         if open.r#type != ChannelType::Session {
             write.encode(&ChannelOpenFailure::unknown_type(open.sender_channel))?;
             return Ok(());
@@ -73,7 +95,7 @@ impl Channels {
         Ok(())
     }
 
-    pub(crate) fn request(
+    fn request(
         &mut self,
         request: ChannelRequest<'_>,
         write: &mut WriteState,
@@ -207,7 +229,7 @@ impl Channels {
         Ok(())
     }
 
-    pub(crate) fn adjust_window(&mut self, adjust: &ChannelWindowAdjust) -> Result<(), ProtoError> {
+    fn adjust_window(&mut self, adjust: &ChannelWindowAdjust) -> Result<(), ProtoError> {
         let Some(channel) = self.channels.get_mut(&adjust.recipient_channel) else {
             return Err(ProtoError::InvalidPacket(
                 "channel window adjust for unknown channel ID",
@@ -222,7 +244,7 @@ impl Channels {
         Ok(())
     }
 
-    pub(crate) fn data<'m, 's>(
+    fn data<'m, 's>(
         &'s mut self,
         data: &'m ChannelData<'m>,
         write: &mut WriteState,
@@ -259,7 +281,7 @@ impl Channels {
         })
     }
 
-    pub(crate) fn eof(&mut self, eof: &ChannelEof) -> Result<(), ProtoError> {
+    fn eof(&mut self, eof: &ChannelEof) -> Result<(), ProtoError> {
         let Some(_) = self.channels.get_mut(&eof.recipient_channel) else {
             return Err(ProtoError::InvalidPacket(
                 "channel eof for unknown channel ID",
@@ -270,11 +292,7 @@ impl Channels {
         Ok(())
     }
 
-    pub(crate) fn close(
-        &mut self,
-        close: &ChannelClose,
-        write: &mut WriteState,
-    ) -> Result<(), Error> {
+    fn close(&mut self, close: &ChannelClose, write: &mut WriteState) -> Result<(), Error> {
         let Some(channel) = self.channels.get_mut(&close.recipient_channel) else {
             warn!(channel_id = %close.recipient_channel, "channel close for unknown channel ID");
             return Ok(());
