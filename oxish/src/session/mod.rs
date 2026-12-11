@@ -14,7 +14,7 @@ use tracing::{debug, info, instrument, trace, warn};
 
 #[cfg(debug_assertions)]
 use crate::KeyExchangeOutput;
-use crate::{Connection, Error, receive};
+use crate::{Connection, Error, Reader};
 
 mod connections;
 pub(crate) use connections::Channels;
@@ -62,7 +62,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Session<T> {
     pub async fn run(mut self) -> Result<(), Error> {
         loop {
             tokio::select! {
-                result = receive(&mut self.conn.stream, &mut self.conn.read) => {
+                result = Reader::new(&mut self.conn.stream, &mut self.conn.read).receive() => {
                     let packet = result?;
                     let kx = packet.message_type == MessageType::KeyExchangeInit
                         || self.kx.in_progress();

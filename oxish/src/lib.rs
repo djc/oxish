@@ -71,7 +71,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
         // Drive the key exchange to completion, one packet at a time.
         let mut kx = InitialKeyExchangeState::new(exchange, identities, host_keys);
         loop {
-            let packet = receive(&mut self.stream, &mut self.read).await?;
+            let packet = Reader::new(&mut self.stream, &mut self.read)
+                .receive()
+                .await?;
             let Some(output) = kx.handle(packet, &mut self.write, provider)? else {
                 self.flush().await?;
                 continue;
@@ -96,8 +98,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
     }
 
     async fn identify(&mut self) -> Result<(HandshakeBuffer, Identities), Error> {
+        let mut reader = Reader::new(&mut self.stream, &mut self.read);
         let (buf, Decoded { value: ident, next }) = loop {
-            let bytes = buffer(&mut self.stream, &mut self.read).await?;
+            let bytes = reader.buffer().await?;
             match Identification::decode(bytes) {
                 Ok(Completion::Complete(decoded)) => break (bytes, decoded),
                 Ok(Completion::Incomplete(_length)) => continue,
@@ -370,37 +373,39 @@ impl Decode<'_> for SideState {
     }
 }
 
-async fn receive<'a>(
-    stream: &mut (impl AsyncRead + Unpin),
+struct Reader<'a, T: AsyncRead + Unpin> {
+    stream: &'a mut T,
     state: &'a mut ReadState,
-) -> Result<IncomingPacket<'a>, Error> {
-    loop {
-        // `PacketLength` enforces a reasonable maximum packet length.
-        let header = match state.decrypt() {
-            Ok(Completion::Complete(header)) => header,
-            Ok(Completion::Incomplete(_amount)) | Err(ProtoError::Incomplete(_amount)) => {
-                buffer(stream, state).await?;
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        };
-
-        return Ok(state.decode(header)?);
-    }
 }
 
-async fn buffer<'a>(
-    stream: &mut (impl AsyncRead + Unpin),
-    state: &'a mut ReadState,
-) -> Result<&'a [u8], Error> {
-    let read = stream.read_buf(&mut state.buf).await?;
-    trace!(read, "read from stream");
-    match read {
-        0 => Err(Error::Io(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "EOF",
-        ))),
-        _ => Ok(&state.buf),
+impl<'a, T: AsyncRead + Unpin> Reader<'a, T> {
+    fn new(stream: &'a mut T, state: &'a mut ReadState) -> Self {
+        Self { stream, state }
+    }
+
+    async fn receive(mut self) -> Result<IncomingPacket<'a>, Error> {
+        loop {
+            match self.state.decrypt() {
+                Ok(Completion::Complete(header)) => return Ok(self.state.decode(header)?),
+                Ok(Completion::Incomplete(_amount)) | Err(ProtoError::Incomplete(_amount)) => {
+                    self.buffer().await?;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    async fn buffer(&mut self) -> Result<&[u8], Error> {
+        let read = self.stream.read_buf(&mut self.state.buf).await?;
+        trace!(read, "read from stream");
+        match read {
+            0 => Err(Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EOF",
+            ))),
+            _ => Ok(&self.state.buf),
+        }
     }
 }
 
