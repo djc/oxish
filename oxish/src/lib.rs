@@ -385,7 +385,7 @@ async fn receive<'a>(
             Err(error) => return Err(error.into()),
         };
 
-        return Ok(state.decode_packet(header)?);
+        return Ok(state.decode(header)?);
     }
 }
 
