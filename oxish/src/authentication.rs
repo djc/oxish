@@ -17,7 +17,7 @@ use tokio::{
 };
 use tracing::{debug, error, info, instrument, warn};
 
-use crate::{Connection, Error, RootPolicy, receive};
+use crate::{Connection, Error, Reader, RootPolicy};
 
 #[instrument(name = "authentication", skip(session_id, conn, store, provider), fields(addr = %conn.addr))]
 pub(crate) async fn authenticate<T: AsyncRead + AsyncWrite + Unpin>(
@@ -30,7 +30,9 @@ pub(crate) async fn authenticate<T: AsyncRead + AsyncWrite + Unpin>(
     let mut state = AuthenticationState::default();
     let future = async {
         loop {
-            let packet = receive(&mut conn.stream, &mut conn.read).await?;
+            let packet = Reader::new(&mut conn.stream, &mut conn.read)
+                .receive()
+                .await?;
             let handled = state
                 .handle(
                     packet,
