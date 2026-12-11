@@ -2,6 +2,7 @@ use core::{
     future,
     ops::ControlFlow,
     str::{self, FromStr},
+    task::Poll,
 };
 
 #[cfg(debug_assertions)]
@@ -65,19 +66,26 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Session<T> {
     #[instrument(name = "connection", skip(self), fields(addr = %self.conn.addr))]
     pub async fn run(mut self) -> Result<(), Error> {
         loop {
-            tokio::select! {
-                result = future::poll_fn(|cx| Reader::new(&mut self.conn.stream, &mut self.conn.read).poll_header(cx)) => {
-                    if let ControlFlow::Break(()) = self.receive(result?).await? {
-                        return Ok(());
-                    }
+            let future = future::poll_fn(|cx| -> Poll<Result<Option<PacketHeader>, Error>> {
+                // No channel traffic may be sent while a key exchange is in progress
+                let terminals = match self.kx.in_progress() {
+                    false => self.channels.poll_terminals(&mut self.conn.write, cx)?,
+                    true => Poll::Pending,
+                };
 
-                    self.conn.flush().await?;
+                match Reader::new(&mut self.conn.stream, &mut self.conn.read).poll_header(cx)? {
+                    Poll::Ready(packet) => Poll::Ready(Ok(Some(packet))),
+                    Poll::Pending => terminals.map(|()| Ok(None)),
                 }
-                result = future::poll_fn(|cx| self.channels.poll_terminals(&mut self.conn.write, cx)), if !self.kx.in_progress() => {
-                    result?;
-                    self.conn.flush().await?;
+            });
+
+            if let Some(header) = future.await? {
+                if let ControlFlow::Break(()) = self.receive(header).await? {
+                    return Ok(());
                 }
             }
+
+            self.conn.flush().await?;
         }
     }
 
