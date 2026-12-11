@@ -3,7 +3,7 @@ use core::str::{self, FromStr};
 #[cfg(debug_assertions)]
 use proto::SessionHostKey;
 use proto::{
-    Disconnect, GlobalRequest, MessageType, Pretty,
+    Disconnect, GlobalRequest, MessageType,
     auth::KeyOptions,
     channels::{ChannelRequest, ChannelRequestType},
     crypto::CryptoProvider,
@@ -104,26 +104,18 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Session<T> {
                         _ => {}
                     }
 
-                    let channel_message = IncomingChannelMessage::try_from(packet)?;
-                    debug!(message = %Pretty(&channel_message), "handling channel message");
-                    match channel_message {
-                        IncomingChannelMessage::Open(open) => self.channels.open(open, &mut self.conn.write),
+                    let message = IncomingChannelMessage::try_from(packet)?;
+                    // Warn about non-post-quantum key exchange when the client requests a PTY
+                    let banner = match &message {
                         IncomingChannelMessage::Request(request) => {
-                            let banner = banner(&request, self.kx.client_identity(), self.post_quantum_kx);
-                            self.channels.request(request, &mut self.conn.write, banner.as_deref(), &self.options)
+                            banner(request, self.kx.client_identity(), self.post_quantum_kx)
                         }
-                        IncomingChannelMessage::Data(data) => match self.channels.data(&data, &mut self.conn.write) {
-                            Ok(Some((session, data))) => match session.write(data).await {
-                                Ok(_) => Ok(()),
-                                Err(error) => Err(error.into()),
-                            },
-                            Ok(None) => Ok(()),
-                            Err(error) => Err(error.into()),
-                        }
-                        IncomingChannelMessage::WindowAdjust(adjust) => self.channels.adjust_window(&adjust).map_err(Into::into),
-                        IncomingChannelMessage::Eof(eof) => self.channels.eof(&eof).map_err(Into::into),
-                        IncomingChannelMessage::Close(close) => self.channels.close(&close, &mut self.conn.write),
-                    }?;
+                        _ => None,
+                    };
+
+                    self.channels
+                        .handle(message, &mut self.conn.write, banner.as_deref(), &self.options)
+                        .await?;
 
                     self.conn.flush().await?;
                 }
