@@ -13,7 +13,7 @@ fn padding_too_large() {
 fn decode<'a>(bytes: &[u8], state: &'a mut ReadState) -> Result<IncomingPacket<'a>, ProtoError> {
     state.buf.extend_from_slice(bytes);
     match state.poll_packet()? {
-        Completion::Complete(header) => state.decode_packet(header),
+        Completion::Complete(header) => state.decode(header),
         Completion::Incomplete(needed) => Err(ProtoError::Incomplete(needed)),
     }
 }

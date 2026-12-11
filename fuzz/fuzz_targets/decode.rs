@@ -16,7 +16,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
-    let Ok(packet) = state.decode_packet(header) else {
+    let Ok(packet) = state.decode(header) else {
         return;
     };
 
