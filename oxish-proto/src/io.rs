@@ -33,7 +33,7 @@ impl ReadState {
     /// Verify and decrypt the next packet in the buffer, if complete
     ///
     /// On success, returns the packet's [`PacketHeader`] for use with [`Self::decode()`].
-    pub fn poll_packet(&mut self) -> Result<Completion<PacketHeader>, ProtoError> {
+    pub fn decrypt(&mut self) -> Result<Completion<PacketHeader>, ProtoError> {
         // Compact the internal buffer
         if self.last_length > 0 {
             self.buf.copy_within(self.last_length.., 0);
@@ -95,7 +95,7 @@ impl ReadState {
         }))
     }
 
-    /// Decode a packet decrypted by an earlier call to [`Self::poll_packet()`]
+    /// Decode a packet decrypted by an earlier call to [`Self::decrypt()`]
     pub fn decode<'a>(&'a self, header: PacketHeader) -> Result<IncomingPacket<'a>, ProtoError> {
         let Some((_, next)) = self.buf.split_first_chunk::<4>() else {
             return Err(ProtoError::Incomplete(Some(4 - self.buf.len())));
