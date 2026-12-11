@@ -376,8 +376,8 @@ async fn receive<'a>(
 ) -> Result<IncomingPacket<'a>, Error> {
     loop {
         // `PacketLength` enforces a reasonable maximum packet length.
-        let (seq, packet_length) = match state.poll_packet() {
-            Ok(Completion::Complete((seq, packet_length))) => (seq, packet_length),
+        let header = match state.poll_packet() {
+            Ok(Completion::Complete(header)) => header,
             Ok(Completion::Incomplete(_amount)) | Err(ProtoError::Incomplete(_amount)) => {
                 buffer(stream, state).await?;
                 continue;
@@ -385,7 +385,7 @@ async fn receive<'a>(
             Err(error) => return Err(error.into()),
         };
 
-        return Ok(state.decode_packet(seq, packet_length)?);
+        return Ok(state.decode_packet(header)?);
     }
 }
 
