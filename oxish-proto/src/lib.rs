@@ -238,7 +238,7 @@ impl TryFrom<u32> for DisconnectReason {
 ///
 /// See <https://www.rfc-editor.org/rfc/rfc4253#section-6> for the packet format.
 pub struct IncomingPacket<'a> {
-    pub(crate) sequence_number: u32,
+    pub(crate) seq: u32,
     /// The message type from the first byte of the payload
     pub message_type: MessageType,
     pub(crate) payload: &'a [u8],
@@ -257,13 +257,13 @@ impl IncomingPacket<'_> {
 impl fmt::Debug for IncomingPacket<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
-            sequence_number,
+            seq,
             message_type,
             payload: _,
         } = self;
 
         f.debug_struct("IncomingPacket")
-            .field("sequence_number", sequence_number)
+            .field("seq", seq)
             .field("message_type", message_type)
             .finish_non_exhaustive()
     }

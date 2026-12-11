@@ -297,7 +297,7 @@ pub fn resume(provider: &'static dyn CryptoProvider) -> Result<Session<TcpStream
     let sealer = provider.sealing_key(write.counter, &write.source)?;
 
     let mut write_state = WriteState::new(provider.secure_random());
-    write_state.sequence_number = write.sequence_number;
+    write_state.seq = write.seq;
     write_state.sealer = Some(sealer);
 
     let stream = std::net::TcpStream::from(fd);
@@ -312,7 +312,7 @@ pub fn resume(provider: &'static dyn CryptoProvider) -> Result<Session<TcpStream
             read: ReadState {
                 buf: read_buf,
                 last_length: 0,
-                sequence_number: read.sequence_number,
+                seq: read.seq,
                 opener: Some(opener),
             },
             write: write_state,

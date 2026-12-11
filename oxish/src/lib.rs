@@ -295,7 +295,7 @@ impl<H> fmt::Debug for SessionState<H> {
 struct SideState {
     source: KeySourceSide,
     counter: u64,
-    sequence_number: u32,
+    seq: u32,
 }
 
 impl Encode for SideState {
@@ -308,14 +308,14 @@ impl Encode for SideState {
                     initial_iv,
                 },
             counter,
-            sequence_number,
+            seq,
         } = self;
 
         algorithm.encode(buf);
         encryption_key.encode(buf);
         initial_iv.encode(buf);
         counter.encode(buf);
-        sequence_number.encode(buf);
+        seq.encode(buf);
     }
 }
 
@@ -353,10 +353,7 @@ impl Decode<'_> for SideState {
             next,
         } = u64::decode(next)?;
 
-        let Decoded {
-            value: sequence_number,
-            next,
-        } = u32::decode(next)?;
+        let Decoded { value: seq, next } = u32::decode(next)?;
 
         Ok(Decoded {
             value: Self {
@@ -366,7 +363,7 @@ impl Decode<'_> for SideState {
                     encryption_key: encryption_key.to_owned(),
                 },
                 counter,
-                sequence_number,
+                seq,
             },
             next,
         })
@@ -379,10 +376,8 @@ async fn receive<'a>(
 ) -> Result<IncomingPacket<'a>, Error> {
     loop {
         // `PacketLength` enforces a reasonable maximum packet length.
-        let (sequence_number, packet_length) = match state.poll_packet() {
-            Ok(Completion::Complete((sequence_number, packet_length))) => {
-                (sequence_number, packet_length)
-            }
+        let (seq, packet_length) = match state.poll_packet() {
+            Ok(Completion::Complete((seq, packet_length))) => (seq, packet_length),
             Ok(Completion::Incomplete(_amount)) | Err(ProtoError::Incomplete(_amount)) => {
                 buffer(stream, state).await?;
                 continue;
@@ -390,7 +385,7 @@ async fn receive<'a>(
             Err(error) => return Err(error.into()),
         };
 
-        return Ok(state.decode_packet(sequence_number, packet_length)?);
+        return Ok(state.decode_packet(seq, packet_length)?);
     }
 }
 

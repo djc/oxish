@@ -312,9 +312,9 @@ impl KeyUpdate {
     /// Install the new keys and reset the sequence numbers if necessary
     pub fn apply(self, write: &mut WriteState, read: &mut ReadState) -> Result<(), ProtoError> {
         write.encode(&NewKeys)?;
-        write.reset_sequence_number(self.strict_kx.as_ref());
+        write.reset_seq(self.strict_kx.as_ref());
         write.sealer = Some(self.sealer);
-        read.reset_sequence_number(self.strict_kx.as_ref());
+        read.reset_seq(self.strict_kx.as_ref());
         read.opener = Some(self.opener);
         Ok(())
     }
