@@ -2,7 +2,13 @@
 
 #![warn(missing_docs)]
 
-use core::{fmt, future, net::SocketAddr, pin::Pin, str::FromStr};
+use core::{
+    fmt, future,
+    net::SocketAddr,
+    pin::{Pin, pin},
+    str::FromStr,
+    task::{Context, Poll},
+};
 use std::{io, str, task::ready};
 
 use anyhow::Context as _;
@@ -18,7 +24,8 @@ pub use aws_lc::DEFAULT_PROVIDER;
 pub use graviola::DEFAULT_PROVIDER;
 use proto::{
     Completion, Decode, Decoded, Encode, HostKeys, Identification, IdentificationError, Ignore,
-    IncomingPacket, PROTOCOL, ProtoError, ReadState, ServerHostKey, SessionHostKey, WriteState,
+    IncomingPacket, PROTOCOL, PacketHeader, ProtoError, ReadState, ServerHostKey, SessionHostKey,
+    WriteState,
     auth::KeyOptions,
     crypto::{CryptoError, CryptoProvider, Digest, HandshakeBuffer, KeyLengths, KeySourceSide},
     key_exchange::{
@@ -383,29 +390,53 @@ impl<'a, T: AsyncRead + Unpin> Reader<'a, T> {
         Self { stream, state }
     }
 
+    /// Receive the next packet from the stream
     async fn receive(mut self) -> Result<IncomingPacket<'a>, Error> {
+        let header = future::poll_fn(|cx| self.poll_header(cx)).await?;
+        Ok(self.state.decode(header)?)
+    }
+
+    /// Read from the stream until a complete packet has been buffered
+    ///
+    /// Yields the packet's [`PacketHeader`] for use with [`ReadState::decode()`];
+    /// the packet itself stays in the read state's buffer. This leaves the caller free to borrow
+    /// other state (like the connection's [`WriteState`]) alongside the decoded packet.
+    fn poll_header(&mut self, cx: &mut Context<'_>) -> Poll<Result<PacketHeader, Error>> {
         loop {
             match self.state.decrypt() {
-                Ok(Completion::Complete(header)) => return Ok(self.state.decode(header)?),
+                Ok(Completion::Complete(header)) => return Poll::Ready(Ok(header)),
                 Ok(Completion::Incomplete(_amount)) | Err(ProtoError::Incomplete(_amount)) => {
-                    self.buffer().await?;
-                    continue;
+                    ready!(self.poll_buffer(cx))?;
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Poll::Ready(Err(error.into())),
             }
         }
     }
 
+    /// Read more data from the stream into the read state's buffer, yielding the buffer
     async fn buffer(&mut self) -> Result<&[u8], Error> {
-        let read = self.stream.read_buf(&mut self.state.buf).await?;
+        future::poll_fn(|cx| self.poll_buffer(cx)).await?;
+        Ok(&self.state.buf)
+    }
+
+    /// Read more data from the stream into the read state's buffer
+    ///
+    /// Yields the number of bytes read, or an error if the stream has reached EOF.
+    fn poll_buffer(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize, Error>> {
+        // The `read_buf()` future holds no state of its own, so it is fine to create a new one
+        // for every poll.
+        let future = self.stream.read_buf(&mut self.state.buf);
+        let pinned = pin!(future);
+        let read = ready!(pinned.poll(cx))?;
+
         trace!(read, "read from stream");
-        match read {
+        Poll::Ready(match read {
             0 => Err(Error::Io(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "EOF",
             ))),
-            _ => Ok(&self.state.buf),
-        }
+            _ => Ok(read),
+        })
     }
 }
 

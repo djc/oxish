@@ -1,12 +1,13 @@
 use core::{
     future,
+    ops::ControlFlow,
     str::{self, FromStr},
 };
 
 #[cfg(debug_assertions)]
 use proto::SessionHostKey;
 use proto::{
-    Disconnect, GlobalRequest, MessageType,
+    Disconnect, GlobalRequest, MessageType, PacketHeader,
     auth::KeyOptions,
     channels::{ChannelRequest, ChannelRequestType},
     crypto::CryptoProvider,
@@ -65,60 +66,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Session<T> {
     pub async fn run(mut self) -> Result<(), Error> {
         loop {
             tokio::select! {
-                result = Reader::new(&mut self.conn.stream, &mut self.conn.read).receive() => {
-                    let packet = result?;
-                    let kx = packet.message_type == MessageType::KeyExchangeInit
-                        || self.kx.in_progress();
-                    match packet.message_type {
-                        MessageType::Ignore | MessageType::Debug => {
-                            trace!(?packet.message_type, "ignoring transport-layer message");
-                            continue;
-                        }
-                        MessageType::Disconnect => {
-                            match Disconnect::try_from(packet) {
-                                Ok(disconnect) => info!(?disconnect, "received disconnect packet, closing connection"),
-                                Err(error) => warn!(%error, "failed to read disconnect packet"),
-                            }
-                            return Ok(());
-                        }
-                        _ if kx => {
-                            if let Some(rekeyed) = self.kx.handle(packet, &mut self.conn.write, self.provider)? {
-                                let Rekeyed { update, post_quantum_kx } = rekeyed;
-                                update.apply(&mut self.conn.write, &mut self.conn.read)?;
-                                self.post_quantum_kx = post_quantum_kx;
-                                debug!("completed client-initiated rekey");
-                            }
-                            self.conn.flush().await?;
-                            continue;
-                        }
-                        MessageType::GlobalRequest => {
-                            let request = GlobalRequest::try_from(packet)?;
-                            debug!(name = %String::from_utf8_lossy(request.name), "refusing unsupported global request");
-                            if request.want_reply {
-                                self.conn.write.encode(&MessageType::RequestFailure)?;
-                                self.conn.flush().await?;
-                            }
-                            continue;
-                        }
-                        MessageType::RequestSuccess | MessageType::RequestFailure => {
-                            trace!(?packet.message_type, "ignoring unexpected global request reply");
-                            continue;
-                        }
-                        _ => {}
+                result = future::poll_fn(|cx| Reader::new(&mut self.conn.stream, &mut self.conn.read).poll_header(cx)) => {
+                    if let ControlFlow::Break(()) = self.receive(result?).await? {
+                        return Ok(());
                     }
-
-                    let message = IncomingChannelMessage::try_from(packet)?;
-                    // Warn about non-post-quantum key exchange when the client requests a PTY
-                    let banner = match &message {
-                        IncomingChannelMessage::Request(request) => {
-                            banner(request, self.kx.client_identity(), self.post_quantum_kx)
-                        }
-                        _ => None,
-                    };
-
-                    self.channels
-                        .handle(message, &mut self.conn.write, banner.as_deref(), &self.options)
-                        .await?;
 
                     self.conn.flush().await?;
                 }
@@ -128,6 +79,78 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Session<T> {
                 }
             }
         }
+    }
+
+    /// Handle a received packet, yielding `Break` once the client has disconnected
+    ///
+    /// Transport-layer messages are handled here; channel messages are dispatched to
+    /// [`Channels::handle()`]. Replies are encoded into the connection's write buffer, which
+    /// the caller is expected to flush.
+    async fn receive(&mut self, header: PacketHeader) -> Result<ControlFlow<()>, Error> {
+        let packet = self.conn.read.decode(header)?;
+        let kx = packet.message_type == MessageType::KeyExchangeInit || self.kx.in_progress();
+        match packet.message_type {
+            MessageType::Ignore | MessageType::Debug => {
+                trace!(?packet.message_type, "ignoring transport-layer message");
+            }
+            MessageType::Disconnect => {
+                match Disconnect::try_from(packet) {
+                    Ok(disconnect) => {
+                        info!(
+                            ?disconnect,
+                            "received disconnect packet, closing connection"
+                        )
+                    }
+                    Err(error) => warn!(%error, "failed to read disconnect packet"),
+                }
+                return Ok(ControlFlow::Break(()));
+            }
+            _ if kx => {
+                let rekeyed = self
+                    .kx
+                    .handle(packet, &mut self.conn.write, self.provider)?;
+                if let Some(Rekeyed {
+                    update,
+                    post_quantum_kx,
+                }) = rekeyed
+                {
+                    update.apply(&mut self.conn.write, &mut self.conn.read)?;
+                    self.post_quantum_kx = post_quantum_kx;
+                    debug!("completed client-initiated rekey");
+                }
+            }
+            MessageType::GlobalRequest => {
+                let request = GlobalRequest::try_from(packet)?;
+                debug!(name = %String::from_utf8_lossy(request.name), "refusing unsupported global request");
+                if request.want_reply {
+                    self.conn.write.encode(&MessageType::RequestFailure)?;
+                }
+            }
+            MessageType::RequestSuccess | MessageType::RequestFailure => {
+                trace!(?packet.message_type, "ignoring unexpected global request reply");
+            }
+            _ => {
+                let message = IncomingChannelMessage::try_from(packet)?;
+                // Warn about non-post-quantum key exchange when the client requests a PTY
+                let banner = match &message {
+                    IncomingChannelMessage::Request(request) => {
+                        banner(request, self.kx.client_identity(), self.post_quantum_kx)
+                    }
+                    _ => None,
+                };
+
+                self.channels
+                    .handle(
+                        message,
+                        &mut self.conn.write,
+                        banner.as_deref(),
+                        &self.options,
+                    )
+                    .await?;
+            }
+        }
+
+        Ok(ControlFlow::Continue(()))
     }
 }
 
