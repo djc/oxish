@@ -32,9 +32,8 @@ pub struct ReadState {
 impl ReadState {
     /// Verify and decrypt the next packet in the buffer, if complete
     ///
-    /// On success, returns the packet's sequence number and length for use with
-    /// [`Self::decode_packet()`].
-    pub fn poll_packet(&mut self) -> Result<Completion<(u32, PacketLength)>, ProtoError> {
+    /// On success, returns the packet's [`PacketHeader`] for use with [`Self::decode_packet()`].
+    pub fn poll_packet(&mut self) -> Result<Completion<PacketHeader>, ProtoError> {
         // Compact the internal buffer
         if self.last_length > 0 {
             self.buf.copy_within(self.last_length.., 0);
@@ -90,14 +89,16 @@ impl ReadState {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         self.last_length = 4 + usize::from(packet_length) + tag_len;
-        Ok(Completion::Complete((seq, packet_length)))
+        Ok(Completion::Complete(PacketHeader {
+            seq,
+            len: packet_length,
+        }))
     }
 
     /// Decode a packet decrypted by an earlier call to [`Self::poll_packet()`]
     pub fn decode_packet<'a>(
         &'a self,
-        seq: u32,
-        packet_length: PacketLength,
+        header: PacketHeader,
     ) -> Result<IncomingPacket<'a>, ProtoError> {
         let Some((_, next)) = self.buf.split_first_chunk::<4>() else {
             return Err(ProtoError::Incomplete(Some(4 - self.buf.len())));
@@ -108,7 +109,7 @@ impl ReadState {
             next,
         } = PaddingLength::decode(next)?;
 
-        let payload_len = u32::from(packet_length)
+        let payload_len = u32::from(header.len)
             .checked_sub(1) // padding length
             .and_then(|len| len.checked_sub(padding_length.0 as u32)) // padding
             .ok_or(ProtoError::InvalidPacket(
@@ -140,7 +141,7 @@ impl ReadState {
         };
 
         Ok(IncomingPacket {
-            seq,
+            seq: header.seq,
             message_type,
             payload,
         })
@@ -176,6 +177,12 @@ impl Default for ReadState {
             opener: None,
         }
     }
+}
+
+/// Header information for a decrypted SSH packet
+pub struct PacketHeader {
+    seq: u32,
+    len: PacketLength,
 }
 
 /// The writer and encryption state for an SSH connection

@@ -12,11 +12,11 @@ fuzz_target!(|data: &[u8]| {
     let mut state = ReadState::default();
     state.buf.extend_from_slice(data);
 
-    let Ok(Completion::Complete((seq, packet_length))) = state.poll_packet() else {
+    let Ok(Completion::Complete(header)) = state.poll_packet() else {
         return;
     };
 
-    let Ok(packet) = state.decode_packet(seq, packet_length) else {
+    let Ok(packet) = state.decode_packet(header) else {
         return;
     };
 
