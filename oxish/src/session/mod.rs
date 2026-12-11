@@ -1,4 +1,7 @@
-use core::str::{self, FromStr};
+use core::{
+    future,
+    str::{self, FromStr},
+};
 
 #[cfg(debug_assertions)]
 use proto::SessionHostKey;
@@ -18,7 +21,7 @@ use crate::{Connection, Error, Reader};
 
 mod connections;
 pub(crate) use connections::Channels;
-use connections::{IncomingChannelMessage, TerminalsFuture};
+use connections::IncomingChannelMessage;
 
 /// A single SSH session's state
 ///
@@ -119,7 +122,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Session<T> {
 
                     self.conn.flush().await?;
                 }
-                result = TerminalsFuture::new(self.channels.channels_mut(), &mut self.conn.write), if !self.kx.in_progress() => {
+                result = future::poll_fn(|cx| self.channels.poll_terminals(&mut self.conn.write, cx)), if !self.kx.in_progress() => {
                     result?;
                     self.conn.flush().await?;
                 }
