@@ -12,7 +12,7 @@ fuzz_target!(|data: &[u8]| {
     let mut state = ReadState::default();
     state.buf.extend_from_slice(data);
 
-    let Ok(Completion::Complete(header)) = state.poll_packet() else {
+    let Ok(Completion::Complete(header)) = state.decrypt() else {
         return;
     };
 
