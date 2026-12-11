@@ -167,12 +167,12 @@ impl Server {
             read: SideState {
                 source: kx.keys.client_to_server,
                 counter: read.opener.as_ref().map_or(0, |opener| opener.counter()),
-                sequence_number: read.sequence_number,
+                seq: read.seq,
             },
             write: SideState {
                 source: kx.keys.server_to_client,
                 counter: write.sealer.as_ref().map_or(0, |sealer| sealer.counter()),
-                sequence_number: write.sequence_number,
+                seq: write.seq,
             },
             read_buf: mem::take(&mut read.buf),
             options,

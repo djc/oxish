@@ -85,12 +85,7 @@ pub trait OpeningKey: Send + Sync {
     /// `data` is the `packet_length` field (4 bytes) followed by the ciphertext. On
     /// success the ciphertext portion is decrypted in place; returns `Err` if the tag
     /// does not verify.
-    fn open_in_place(
-        &mut self,
-        sequence_number: u32,
-        data: &mut [u8],
-        tag: &[u8],
-    ) -> Result<(), CryptoError>;
+    fn open_in_place(&mut self, seq: u32, data: &mut [u8], tag: &[u8]) -> Result<(), CryptoError>;
 
     /// Recover the 4-byte `packet_length` field
     ///

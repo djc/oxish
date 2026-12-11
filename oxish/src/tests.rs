@@ -628,7 +628,7 @@ fn session_state_round_trip() {
                 encryption_key: vec![1; 16],
             },
             counter: 42,
-            sequence_number: 17,
+            seq: 17,
         },
         write: SideState {
             source: KeySourceSide {
@@ -637,7 +637,7 @@ fn session_state_round_trip() {
                 encryption_key: vec![3; 16],
             },
             counter: 7,
-            sequence_number: 23,
+            seq: 23,
         },
         read_buf: b"pipelined".to_vec(),
         options: KeyOptions {
@@ -674,9 +674,9 @@ fn session_state_round_trip() {
     assert_eq!(decoded.write.source.encryption_key, [3; 16]);
     assert_eq!(decoded.write.source.initial_iv, [4; 12]);
     assert_eq!(decoded.read.counter, 42);
-    assert_eq!(decoded.read.sequence_number, 17);
+    assert_eq!(decoded.read.seq, 17);
     assert_eq!(decoded.write.counter, 7);
-    assert_eq!(decoded.write.sequence_number, 23);
+    assert_eq!(decoded.write.seq, 23);
     assert_eq!(decoded.options.command.as_deref(), Some("/bin/true"));
 }
 

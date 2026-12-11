@@ -24,7 +24,7 @@ pub struct ReadState {
     /// Sequence number of the next incoming packet
     ///
     /// See <https://www.rfc-editor.org/rfc/rfc4253#section-6.4>.
-    pub sequence_number: u32,
+    pub seq: u32,
     /// Decryption state, or `None` before `SSH_MSG_NEWKEYS` takes effect
     pub opener: Option<Box<dyn OpeningKey>>,
 }
@@ -48,7 +48,7 @@ impl ReadState {
                 return Ok(Completion::Incomplete(Some(4 - self.buf.len())));
             };
 
-            let length_bytes = opener.decrypt_packet_length(self.sequence_number, *length);
+            let length_bytes = opener.decrypt_packet_length(self.seq, *length);
             let Decoded {
                 value: packet_length,
                 next,
@@ -68,7 +68,7 @@ impl ReadState {
             // Verify and decrypt the packet in place in `buf`. `open_in_place` authenticates
             // the cleartext length field, which stays in `buf` alongside the ciphertext even
             // though it is not itself decrypted.
-            opener.open_in_place(self.sequence_number, length_data, tag)?;
+            opener.open_in_place(self.seq, length_data, tag)?;
             (packet_length, tag_len)
         } else {
             let Decoded {
@@ -87,16 +87,16 @@ impl ReadState {
 
         // Note: this needs to be done AFTER the IO to ensure
         // this async function is cancel-safe
-        let sequence_number = self.sequence_number;
-        self.sequence_number = self.sequence_number.wrapping_add(1);
+        let seq = self.seq;
+        self.seq = self.seq.wrapping_add(1);
         self.last_length = 4 + usize::from(packet_length) + tag_len;
-        Ok(Completion::Complete((sequence_number, packet_length)))
+        Ok(Completion::Complete((seq, packet_length)))
     }
 
     /// Decode a packet decrypted by an earlier call to [`Self::poll_packet()`]
     pub fn decode_packet<'a>(
         &'a self,
-        sequence_number: u32,
+        seq: u32,
         packet_length: PacketLength,
     ) -> Result<IncomingPacket<'a>, ProtoError> {
         let Some((_, next)) = self.buf.split_first_chunk::<4>() else {
@@ -140,7 +140,7 @@ impl ReadState {
         };
 
         Ok(IncomingPacket {
-            sequence_number,
+            seq,
             message_type,
             payload,
         })
@@ -154,9 +154,9 @@ impl ReadState {
     /// Reset the receive sequence number to zero
     ///
     /// As required by strict key exchange after receiving `SSH_MSG_NEWKEYS`.
-    pub fn reset_sequence_number(&mut self, strict_kx: Option<&StrictKeyExchange>) {
+    pub fn reset_seq(&mut self, strict_kx: Option<&StrictKeyExchange>) {
         if strict_kx.is_some() {
-            self.sequence_number = 0;
+            self.seq = 0;
         }
     }
 }
@@ -172,7 +172,7 @@ impl Default for ReadState {
         Self {
             buf: Vec::with_capacity(16_384),
             last_length: 0,
-            sequence_number: 0,
+            seq: 0,
             opener: None,
         }
     }
@@ -190,7 +190,7 @@ pub struct WriteState {
     /// Sequence number of the next outgoing packet
     ///
     /// See <https://www.rfc-editor.org/rfc/rfc4253#section-6.4>.
-    pub sequence_number: u32,
+    pub seq: u32,
     /// Encryption state, or `None` before `SSH_MSG_NEWKEYS` takes effect
     pub sealer: Option<Box<dyn SealingKey>>,
 
@@ -204,7 +204,7 @@ impl WriteState {
         Self {
             buf: Vec::with_capacity(16_384),
             written: 0,
-            sequence_number: 0,
+            seq: 0,
             sealer: None,
             secure_random,
         }
@@ -308,10 +308,10 @@ impl WriteState {
                 return Err(ProtoError::Unreachable("unable to split tag from packet"));
             };
 
-            sealer.seal_in_place(self.sequence_number, body, tag)?;
+            sealer.seal_in_place(self.seq, body, tag)?;
         }
 
-        self.sequence_number = self.sequence_number.wrapping_add(1);
+        self.seq = self.seq.wrapping_add(1);
         Ok(())
     }
 
@@ -348,9 +348,9 @@ impl WriteState {
     /// Reset the send sequence number to zero
     ///
     /// As required by strict key exchange after sending `SSH_MSG_NEWKEYS`.
-    pub fn reset_sequence_number(&mut self, strict_kx: Option<&StrictKeyExchange>) {
+    pub fn reset_seq(&mut self, strict_kx: Option<&StrictKeyExchange>) {
         if strict_kx.is_some() {
-            self.sequence_number = 0;
+            self.seq = 0;
         }
     }
 

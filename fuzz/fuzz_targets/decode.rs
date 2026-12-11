@@ -2,21 +2,21 @@
 
 use libfuzzer_sys::fuzz_target;
 use proto::{
-    Completion, Disconnect, MessageType, ReadState,
     auth::{ServiceRequest, UserAuthRequest},
     channels::{ChannelClose, ChannelData, ChannelEof, ChannelOpen, ChannelRequest},
     key_exchange::{EcdhKeyExchangeInit, KeyExchangeInit, NewKeys},
+    Completion, Disconnect, MessageType, ReadState,
 };
 
 fuzz_target!(|data: &[u8]| {
     let mut state = ReadState::default();
     state.buf.extend_from_slice(data);
 
-    let Ok(Completion::Complete((sequence_number, packet_length))) = state.poll_packet() else {
+    let Ok(Completion::Complete((seq, packet_length))) = state.poll_packet() else {
         return;
     };
 
-    let Ok(packet) = state.decode_packet(sequence_number, packet_length) else {
+    let Ok(packet) = state.decode_packet(seq, packet_length) else {
         return;
     };
 
