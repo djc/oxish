@@ -33,8 +33,9 @@ impl Channels {
     /// Drive the channels' terminals forward
     ///
     /// Forwards terminal output to the client, reaps exited shells and encodes the resulting
-    /// channel messages into `write`. Yields `Ready` as soon as a single message has been
-    /// encoded so that the caller can flush `write`; call again to make further progress.
+    /// channel messages into `write`. Yields `Ready` as soon as messages have been encoded
+    /// for a single channel so that the caller can flush `write`; call again to make further
+    /// progress.
     pub(crate) fn poll_terminals(
         &mut self,
         write: &mut WriteState,
@@ -353,7 +354,7 @@ struct Channel {
 impl Channel {
     /// Drive this channel's terminal forward
     ///
-    /// Yields `Ready` as soon as a single message has been encoded into `write`.
+    /// Yields `Ready` as soon as messages have been encoded into `write`.
     fn poll_terminal(
         &mut self,
         local_id: u32,
@@ -364,20 +365,15 @@ impl Channel {
             return Poll::Pending;
         };
 
-        let terminal = loop {
-            match state {
-                TerminalState::Running(terminal) => break terminal,
-                TerminalState::Requested(_) => return Poll::Pending,
-                TerminalState::Exiting { terminal, deadline } => match terminal.poll_wait(cx) {
-                    Poll::Ready(Ok(status)) => {
-                        *state = match status.code() {
-                            Some(code) => TerminalState::Exited(code as u32),
-                            None => TerminalState::Closing,
-                        };
-                    }
+        let terminal = match state {
+            TerminalState::Running(terminal) => terminal,
+            TerminalState::Requested(_) | TerminalState::Closed => return Poll::Pending,
+            TerminalState::Exiting { terminal, deadline } => {
+                let status = match terminal.poll_wait(cx) {
+                    Poll::Ready(Ok(status)) => status.code().map(|code| code as u32),
                     Poll::Ready(Err(error)) => {
                         warn!(%error, "error waiting for shell to exit");
-                        *state = TerminalState::Closing;
+                        None
                     }
                     // No waker is registered for the deadline, so an expired
                     // grace period is only noticed on the next poll (driven by
@@ -392,33 +388,26 @@ impl Channel {
                             "shell did not exit after PTY EOF; killing"
                         );
                         terminal.start_kill();
-                        *state = TerminalState::Closing;
+                        None
                     }
-                },
-                TerminalState::Exited(status) => {
-                    let request = ChannelRequest {
+                };
+
+                self.terminal = Some(TerminalState::Closed);
+                debug_assert!(!self.close_sent);
+                if let Some(status) = status {
+                    write.encode(&ChannelRequest {
                         recipient_channel: self.remote_id,
-                        r#type: ChannelRequestType::ExitStatus(*status),
+                        r#type: ChannelRequestType::ExitStatus(status),
                         want_reply: false,
-                    };
-
-                    *state = TerminalState::Closing;
-                    if !self.close_sent {
-                        write.encode(&request)?;
-                        return Poll::Ready(Ok(()));
-                    }
-                }
-                TerminalState::Closing => {
-                    if self.close_sent {
-                        return Poll::Pending;
-                    }
-
-                    self.close_sent = true;
-                    write.encode(&ChannelClose {
-                        recipient_channel: self.remote_id,
                     })?;
-                    return Poll::Ready(Ok(()));
                 }
+
+                self.close_sent = true;
+                write.encode(&ChannelClose {
+                    recipient_channel: self.remote_id,
+                })?;
+
+                return Poll::Ready(Ok(()));
             }
         };
 
@@ -437,8 +426,7 @@ impl Channel {
             // means all user fds were closed, not that the shell exited, so bound
             // the wait with a grace period after which the shell is killed.
             Poll::Ready(Ok(0)) => {
-                if let TerminalState::Running(terminal) =
-                    mem::replace(state, TerminalState::Closing)
+                if let TerminalState::Running(terminal) = mem::replace(state, TerminalState::Closed)
                 {
                     *state = TerminalState::Exiting {
                         terminal,
@@ -519,9 +507,8 @@ enum TerminalState {
         terminal: Terminal,
         deadline: Instant,
     },
-    /// Shell exited with the given status, which still needs to be sent
-    Exited(u32),
-    Closing,
+    /// Exit status (if any) and close have been sent; waiting for the client's close
+    Closed,
 }
 
 impl fmt::Debug for TerminalState {
@@ -533,8 +520,7 @@ impl fmt::Debug for TerminalState {
                 terminal: _,
                 deadline,
             } => f.debug_tuple("Exiting").field(deadline).finish(),
-            Self::Exited(status) => f.debug_tuple("Exited").field(status).finish(),
-            Self::Closing => f.debug_tuple("Closing").finish(),
+            Self::Closed => f.debug_tuple("Closed").finish(),
         }
     }
 }
