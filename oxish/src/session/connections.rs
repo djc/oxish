@@ -237,15 +237,11 @@ impl Channels {
             return Ok(());
         };
 
-        let Some(window) = channel.send_window.checked_sub(banner.len() as u32) else {
+        if banner.len() > channel.send_window as usize {
             return Ok(());
-        };
+        }
 
-        channel.send_window = window;
-        write.encode(&ChannelData {
-            recipient_channel: channel.remote_id,
-            data: Cow::Borrowed(banner.as_bytes()),
-        })?;
+        channel.send_data(banner.as_bytes(), write)?;
         Ok(())
     }
 
@@ -444,15 +440,22 @@ impl Channel {
                 Poll::Ready(Err(error.into()))
             }
             Poll::Ready(Ok(n)) => {
-                self.send_window = self.send_window.saturating_sub(n as u32);
-                write.encode(&ChannelData {
-                    recipient_channel: self.remote_id,
-                    data: Cow::Borrowed(&buf[..n]),
-                })?;
+                self.send_data(&buf[..n], write)?;
                 Poll::Ready(Ok(()))
             }
             Poll::Pending => Poll::Pending,
         }
+    }
+
+    /// Send `data` to the client, consuming send window
+    ///
+    /// The caller must make sure `data` fits in the send window.
+    fn send_data(&mut self, data: &[u8], write: &mut WriteState) -> Result<(), ProtoError> {
+        self.send_window = self.send_window.saturating_sub(data.len() as u32);
+        write.encode(&ChannelData {
+            recipient_channel: self.remote_id,
+            data: Cow::Borrowed(data),
+        })
     }
 
     fn confirmation(&self, local_id: u32) -> ChannelOpenConfirmation {
