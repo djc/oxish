@@ -37,21 +37,23 @@ impl Channels {
     /// Drive the channels' terminals forward
     ///
     /// Forwards terminal output to the client, reaps exited shells and encodes the resulting
-    /// channel messages into `write`. Yields `Ready` as soon as messages have been encoded
-    /// for a single channel so that the caller can flush `write`; call again to make further
-    /// progress.
+    /// channel messages into `write`. Every channel is polled once per call; yields `Ready` if
+    /// any messages were encoded so that the caller can flush `write`, then call again to make
+    /// further progress.
     pub(crate) fn poll_terminals(
         &mut self,
         write: &mut WriteState,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Error>> {
+        let mut sent = false;
         for (&local_id, channel) in self.channels.iter_mut() {
-            if channel.poll_terminal(local_id, write, cx)?.is_ready() {
-                return Poll::Ready(Ok(()));
-            }
+            sent |= channel.poll_terminal(local_id, write, cx)?.is_ready();
         }
 
-        Poll::Pending
+        match sent {
+            true => Poll::Ready(Ok(())),
+            false => Poll::Pending,
+        }
     }
 
     /// Handle an incoming channel message, encoding any replies into `write`
