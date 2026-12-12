@@ -237,10 +237,6 @@ impl Channels {
             return Ok(());
         };
 
-        if banner.len() > channel.send_window as usize {
-            return Ok(());
-        }
-
         channel.send_data(banner.as_bytes(), write)?;
         Ok(())
     }
@@ -363,6 +359,7 @@ impl Channel {
         write: &mut WriteState,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Error>> {
+        let limit = self.send_limit();
         let Some(state) = &mut self.terminal else {
             return Poll::Pending;
         };
@@ -410,7 +407,6 @@ impl Channel {
         };
 
         let mut buf = [0u8; 4096];
-        let limit = Ord::min(self.maximum_packet_size, self.send_window) as usize;
         let writable = match limit {
             0 => return Poll::Pending,
             _ if limit < buf.len() => &mut buf[..limit],
@@ -449,13 +445,29 @@ impl Channel {
 
     /// Send `data` to the client, consuming send window
     ///
-    /// The caller must make sure `data` fits in the send window.
+    /// `data` is dropped if it exceeds [`Self::send_limit()`].
     fn send_data(&mut self, data: &[u8], write: &mut WriteState) -> Result<(), ProtoError> {
-        self.send_window = self.send_window.saturating_sub(data.len() as u32);
+        if data.len() > self.send_limit() {
+            debug!(
+                len = data.len(),
+                limit = self.send_limit(),
+                "dropping channel data that does not fit"
+            );
+            return Ok(());
+        }
+
+        self.send_window -= data.len() as u32;
         write.encode(&ChannelData {
             recipient_channel: self.remote_id,
             data: Cow::Borrowed(data),
         })
+    }
+
+    /// Maximum amount of data that can be sent in a single packet right now
+    ///
+    /// Bounded by both the send window and the client's maximum packet size.
+    fn send_limit(&self) -> usize {
+        Ord::min(self.maximum_packet_size, self.send_window) as usize
     }
 
     fn confirmation(&self, local_id: u32) -> ChannelOpenConfirmation {
