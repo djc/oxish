@@ -21,9 +21,9 @@ use tracing::{debug, info, instrument, trace, warn};
 use crate::KeyExchangeOutput;
 use crate::{Connection, Error, Reader};
 
-mod connections;
-pub(crate) use connections::Channels;
-use connections::IncomingChannelMessage;
+mod channels;
+pub(crate) use channels::Channels;
+use channels::IncomingChannelMessage;
 
 /// A single SSH session's state
 ///
