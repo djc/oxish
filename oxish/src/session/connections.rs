@@ -34,14 +34,12 @@ impl Channels {
     ///
     /// Forwards terminal output to the client, reaps exited shells and encodes the resulting
     /// channel messages into `write`. Yields `Ready` as soon as a single message has been
-    /// encoded (or a channel has been removed) so that the caller can flush `write`; call
-    /// again to make further progress.
+    /// encoded so that the caller can flush `write`; call again to make further progress.
     pub(crate) fn poll_terminals(
         &mut self,
         write: &mut WriteState,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Error>> {
-        let mut remove = None;
         'channels: for (&local_id, channel) in self.channels.iter_mut() {
             let Some(state) = &mut channel.terminal else {
                 continue;
@@ -66,16 +64,16 @@ impl Channels {
                         // grace period is only noticed on the next poll (driven by
                         // connection traffic).
                         Poll::Pending if Instant::now() < *deadline => continue 'channels,
+                        // A killed shell has no exit code to forward, so close the channel
+                        // right away. Tokio reaps the killed process in the background once
+                        // the `Terminal` is dropped.
                         Poll::Pending => {
                             warn!(
                                 channel = local_id,
                                 "shell did not exit after PTY EOF; killing"
                             );
-                            // Stay in `Exiting`: once the kill takes effect the shell
-                            // becomes reapable and the `Poll::Ready` arms above reap it
-                            // and forward its (signal) status.
                             terminal.start_kill();
-                            continue 'channels;
+                            *state = TerminalState::Closing;
                         }
                     },
                     TerminalState::Exited(status) => {
@@ -91,33 +89,6 @@ impl Channels {
                             return Poll::Ready(Ok(()));
                         }
                     }
-                    TerminalState::Reaping { terminal, deadline } => match terminal.poll_wait(cx) {
-                        Poll::Ready(result) => {
-                            match result {
-                                Ok(_) => {
-                                    debug!(
-                                        channel = local_id,
-                                        "reaped killed shell; removing channel"
-                                    )
-                                }
-                                Err(error) => {
-                                    warn!(%error, "error reaping killed shell; removing channel")
-                                }
-                            }
-                            remove = Some(local_id);
-                            break 'channels;
-                        }
-                        // See `Exiting`: the deadline has no waker of its own.
-                        Poll::Pending if Instant::now() < *deadline => continue 'channels,
-                        Poll::Pending => {
-                            warn!(
-                                channel = local_id,
-                                "killed shell did not exit; removing channel"
-                            );
-                            remove = Some(local_id);
-                            break 'channels;
-                        }
-                    },
                     TerminalState::Closing => {
                         if channel.close_sent {
                             continue 'channels;
@@ -176,11 +147,6 @@ impl Channels {
                 }
                 Poll::Pending => continue,
             }
-        }
-
-        if let Some(local_id) = remove {
-            self.channels.remove(&local_id);
-            return Poll::Ready(Ok(()));
         }
 
         Poll::Pending
@@ -458,34 +424,20 @@ impl Channels {
             })?;
         }
 
-        // The client is no longer listening for output or exit status. Kill the shell,
-        // but keep the channel around so `poll_terminals()` can reap the process before
-        // the channel is dropped.
-        match channel.terminal.take() {
-            Some(
-                TerminalState::Running(mut terminal)
-                | TerminalState::Exiting {
-                    mut terminal,
-                    deadline: _,
-                },
-            ) => {
+        // The client is no longer listening for output or exit status, so kill the shell (if
+        // any) and drop the channel. Tokio reaps the killed process in the background once the
+        // `Terminal` is dropped.
+        match &mut channel.terminal {
+            Some(TerminalState::Running(terminal) | TerminalState::Exiting { terminal, .. }) => {
                 debug!(channel_id = %close.recipient_channel, "received channel close from client; killing shell");
                 terminal.start_kill();
-                channel.terminal = Some(TerminalState::Reaping {
-                    terminal,
-                    deadline: Instant::now() + EXIT_GRACE_PERIOD,
-                });
             }
-            state @ Some(TerminalState::Reaping { .. }) => channel.terminal = state,
-            Some(
-                TerminalState::Requested(_) | TerminalState::Exited(_) | TerminalState::Closing,
-            )
-            | None => {
-                debug!(channel_id = %close.recipient_channel, "received channel close from client; removing");
-                self.channels.remove(&close.recipient_channel);
+            _ => {
+                debug!(channel_id = %close.recipient_channel, "received channel close from client; removing")
             }
         }
 
+        self.channels.remove(&close.recipient_channel);
         Ok(())
     }
 }
@@ -555,11 +507,6 @@ enum TerminalState {
     },
     /// Shell exited with the given status, which still needs to be sent
     Exited(u32),
-    /// Client closed the channel; reap the killed shell (until the deadline), then drop the channel
-    Reaping {
-        terminal: Terminal,
-        deadline: Instant,
-    },
     Closing,
 }
 
@@ -573,10 +520,6 @@ impl fmt::Debug for TerminalState {
                 deadline,
             } => f.debug_tuple("Exiting").field(deadline).finish(),
             Self::Exited(status) => f.debug_tuple("Exited").field(status).finish(),
-            Self::Reaping {
-                terminal: _,
-                deadline,
-            } => f.debug_tuple("Reaping").field(deadline).finish(),
             Self::Closing => f.debug_tuple("Closing").finish(),
         }
     }
@@ -632,7 +575,6 @@ impl<'a> TryFrom<IncomingPacket<'a>> for IncomingChannelMessage<'a> {
 
 const INITIAL_WINDOW_SIZE: u32 = 16 * MAX_PACKET_LEN;
 /// How long to wait for a shell to become reapable after its PTY reports EOF
-/// or after it is killed
 const EXIT_GRACE_PERIOD: Duration = Duration::from_secs(5);
 
 /// Environment variable holding the command requested by the client when a forced command runs
