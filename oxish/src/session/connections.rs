@@ -1,12 +1,15 @@
 use core::{
-    fmt, mem, str,
-    task::{Context, Poll},
+    fmt, mem,
+    pin::Pin,
+    str,
+    task::{Context, Poll, ready},
     time::Duration,
 };
 use std::{
     borrow::Cow,
     collections::{BTreeMap, btree_map::Entry},
-    time::Instant,
+    io,
+    process::ExitStatus,
 };
 
 use proto::{
@@ -19,6 +22,7 @@ use proto::{
     },
     named::ChannelType,
 };
+use tokio::time::{self, Sleep};
 use tracing::{debug, info, warn};
 
 use crate::{Error, platform::Terminal};
@@ -326,7 +330,9 @@ impl Channels {
         // any) and drop the channel. Tokio reaps the killed process in the background once the
         // `Terminal` is dropped.
         match &mut channel.terminal {
-            Some(TerminalState::Running(terminal) | TerminalState::Exiting { terminal, .. }) => {
+            Some(
+                TerminalState::Running(terminal) | TerminalState::Exiting(Exiting { terminal, .. }),
+            ) => {
                 debug!(channel_id = %close.recipient_channel, "received channel close from client; killing shell");
                 terminal.start_kill();
             }
@@ -368,26 +374,22 @@ impl Channel {
         let terminal = match state {
             TerminalState::Running(terminal) => terminal,
             TerminalState::Requested(_) | TerminalState::Closed => return Poll::Pending,
-            TerminalState::Exiting { terminal, deadline } => {
-                let status = match terminal.poll_wait(cx) {
-                    Poll::Ready(Ok(status)) => status.code().map(|code| code as u32),
-                    Poll::Ready(Err(error)) => {
+            TerminalState::Exiting(exiting) => {
+                let status = match ready!(exiting.poll_wait(cx)) {
+                    Some(Ok(status)) => status.code().map(|code| code as u32),
+                    Some(Err(error)) => {
                         warn!(%error, "error waiting for shell to exit");
                         None
                     }
-                    // No waker is registered for the deadline, so an expired
-                    // grace period is only noticed on the next poll (driven by
-                    // connection traffic).
-                    Poll::Pending if Instant::now() < *deadline => return Poll::Pending,
                     // A killed shell has no exit code to forward, so close the channel
                     // right away. Tokio reaps the killed process in the background once
                     // the `Terminal` is dropped.
-                    Poll::Pending => {
+                    None => {
                         warn!(
                             channel = local_id,
                             "shell did not exit after PTY EOF; killing"
                         );
-                        terminal.start_kill();
+                        exiting.terminal.start_kill();
                         None
                     }
                 };
@@ -428,10 +430,7 @@ impl Channel {
             Poll::Ready(Ok(0)) => {
                 if let TerminalState::Running(terminal) = mem::replace(state, TerminalState::Closed)
                 {
-                    *state = TerminalState::Exiting {
-                        terminal,
-                        deadline: Instant::now() + EXIT_GRACE_PERIOD,
-                    };
+                    *state = TerminalState::Exiting(Exiting::new(terminal));
                 }
 
                 write.encode(&ChannelEof {
@@ -503,10 +502,7 @@ enum TerminalState {
     Requested(PtyReq<'static>),
     Running(Terminal),
     /// Waiting to reap the exited shell, until the deadline
-    Exiting {
-        terminal: Terminal,
-        deadline: Instant,
-    },
+    Exiting(Exiting),
     /// Exit status (if any) and close have been sent; waiting for the client's close
     Closed,
 }
@@ -516,12 +512,41 @@ impl fmt::Debug for TerminalState {
         match self {
             Self::Requested(req) => f.debug_tuple("Requested").field(req).finish(),
             Self::Running(_) => f.debug_tuple("Running").field(&"...").finish(),
-            Self::Exiting {
-                terminal: _,
-                deadline,
-            } => f.debug_tuple("Exiting").field(deadline).finish(),
+            Self::Exiting(exiting) => f.debug_tuple("Exiting").field(exiting).finish(),
             Self::Closed => f.debug_tuple("Closed").finish(),
         }
+    }
+}
+
+/// A shell that is expected to close before a deadline
+struct Exiting {
+    terminal: Terminal,
+    deadline: Pin<Box<Sleep>>,
+}
+
+impl Exiting {
+    fn new(terminal: Terminal) -> Self {
+        Self {
+            terminal,
+            deadline: Box::pin(time::sleep(EXIT_GRACE_PERIOD)),
+        }
+    }
+
+    /// Check if the shell has exited, yielding `None` if the deadline passes first
+    fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<ExitStatus>>> {
+        if let Poll::Ready(result) = self.terminal.poll_wait(cx) {
+            return Poll::Ready(Some(result));
+        }
+
+        self.deadline.as_mut().poll(cx).map(|()| None)
+    }
+}
+
+impl fmt::Debug for Exiting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Exiting")
+            .field("deadline", &self.deadline.deadline())
+            .finish_non_exhaustive()
     }
 }
 
