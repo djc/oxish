@@ -268,6 +268,11 @@ pub enum PublicKeyAlgorithm<'a> {
     ///
     /// As defined in <https://www.rfc-editor.org/rfc/rfc8709>.
     Ed25519,
+    /// `ssh-mldsa44-ed25519`
+    ///
+    /// A composite of ML-DSA-44 and Ed25519 that is secure as long as either component is.
+    /// As defined in <https://datatracker.ietf.org/doc/draft-ietf-sshm-composite-sigs/>.
+    MlDsa44Ed25519,
     /// A public key algorithm not known to this implementation
     Unknown(Cow<'a, str>),
 }
@@ -278,6 +283,7 @@ impl PublicKeyAlgorithm<'_> {
         match self {
             Self::EcdsaSha2Nistp256 => PublicKeyAlgorithm::EcdsaSha2Nistp256,
             Self::Ed25519 => PublicKeyAlgorithm::Ed25519,
+            Self::MlDsa44Ed25519 => PublicKeyAlgorithm::MlDsa44Ed25519,
             Self::Unknown(name) => PublicKeyAlgorithm::Unknown(Cow::Owned(name.to_string())),
         }
     }
@@ -288,6 +294,7 @@ impl<'a> Named<'a> for PublicKeyAlgorithm<'a> {
         match name {
             "ecdsa-sha2-nistp256" => Self::EcdsaSha2Nistp256,
             "ssh-ed25519" => Self::Ed25519,
+            "ssh-mldsa44-ed25519" => Self::MlDsa44Ed25519,
             _ => Self::Unknown(Cow::Borrowed(name)),
         }
     }
@@ -296,6 +303,7 @@ impl<'a> Named<'a> for PublicKeyAlgorithm<'a> {
         match self {
             Self::EcdsaSha2Nistp256 => "ecdsa-sha2-nistp256",
             Self::Ed25519 => "ssh-ed25519",
+            Self::MlDsa44Ed25519 => "ssh-mldsa44-ed25519",
             Self::Unknown(name) => name,
         }
     }
