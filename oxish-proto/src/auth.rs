@@ -84,14 +84,14 @@ impl AuthorizedKey {
 
                 key
             }
-            PublicKeyAlgorithm::Ed25519 => {
+            PublicKeyAlgorithm::Ed25519 | PublicKeyAlgorithm::MlDsa44Ed25519 => {
                 let Ok(Decoded { value, next }) = <&[u8]>::decode(next) else {
                     debug!("invalid public key data");
                     return None;
                 };
 
                 if !next.is_empty() {
-                    debug!("trailing data after ED25519 public key");
+                    debug!(?algorithm, "trailing data after public key");
                     return None;
                 }
 
@@ -473,7 +473,9 @@ impl Signature<'_> {
 
                 fixed.to_vec()
             }
-            PublicKeyAlgorithm::Ed25519 => self.signature_blob.to_vec(),
+            PublicKeyAlgorithm::Ed25519 | PublicKeyAlgorithm::MlDsa44Ed25519 => {
+                self.signature_blob.to_vec()
+            }
             algorithm => {
                 warn!(
                     ?algorithm,

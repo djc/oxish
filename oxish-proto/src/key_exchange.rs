@@ -837,7 +837,9 @@ impl Encode for TaggedSignature<'_> {
                     dst.copy_from_slice(&blob_len.to_be_bytes());
                 }
             }
-            PublicKeyAlgorithm::Ed25519 => signature.as_slice().encode(buf),
+            PublicKeyAlgorithm::Ed25519 | PublicKeyAlgorithm::MlDsa44Ed25519 => {
+                signature.as_slice().encode(buf)
+            }
             PublicKeyAlgorithm::Unknown(_) => {
                 unreachable!("unknown algorithm should not be used for signing")
             }
@@ -1160,6 +1162,29 @@ mod tests {
         let mut expected_s = vec![0x05];
         expected_s.extend([0x11; 29]);
         assert_eq!(s, expected_s);
+    }
+
+    #[test]
+    fn mldsa44_ed25519_signature_framing() {
+        // The composite signature is carried as a single opaque string.
+        let signature = [0x5au8; 2420 + 64];
+        let tagged = TaggedSignature {
+            algorithm: PublicKeyAlgorithm::MlDsa44Ed25519,
+            signature: signature.to_vec(),
+        };
+
+        let mut buf = Vec::new();
+        tagged.encode(&mut buf);
+
+        let (inner, next) = decode_string(&buf);
+        assert!(next.is_empty());
+
+        let (name, next) = decode_string(inner);
+        assert_eq!(name, b"ssh-mldsa44-ed25519");
+
+        let (blob, next) = decode_string(next);
+        assert_eq!(blob, signature);
+        assert!(next.is_empty());
     }
 
     #[test]

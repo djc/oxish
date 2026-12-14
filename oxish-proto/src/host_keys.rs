@@ -191,6 +191,7 @@ impl OpenSshKeyV1 {
                     b"nistp256".encode(&mut public); // curve identifier
                     key.public.encode(&mut public);
                 }
+                SshPrivateKey::MlDsa44Ed25519(key) => key.public.encode(&mut public),
             }
 
             public.encode(&mut blob);
@@ -356,6 +357,8 @@ pub enum SshPrivateKey {
     Ed25519(SshEd25519Key),
     /// An `ecdsa-sha2-nistp256` key
     EcdsaSha2Nistp256(SshEcdsaKey),
+    /// An `ssh-mldsa44-ed25519` key
+    MlDsa44Ed25519(SshMlDsa44Ed25519Key),
 }
 
 impl SshPrivateKey {
@@ -369,6 +372,9 @@ impl SshPrivateKey {
             PublicKeyAlgorithm::EcdsaSha2Nistp256 => {
                 Ok(Self::EcdsaSha2Nistp256(SshEcdsaKey::from_pkcs8(pkcs8)?))
             }
+            PublicKeyAlgorithm::MlDsa44Ed25519 => Ok(Self::MlDsa44Ed25519(
+                SshMlDsa44Ed25519Key::from_pkcs8(pkcs8, key.public_key())?,
+            )),
             PublicKeyAlgorithm::Unknown(_) => {
                 Err(ProtoError::InvalidHostKey("unsupported key type"))
             }
@@ -379,6 +385,7 @@ impl SshPrivateKey {
         match self {
             Self::Ed25519(key) => key.to_pkcs8(),
             Self::EcdsaSha2Nistp256(key) => key.to_pkcs8(),
+            Self::MlDsa44Ed25519(key) => key.to_pkcs8(),
         }
     }
 
@@ -386,6 +393,7 @@ impl SshPrivateKey {
         match self {
             Self::Ed25519(_) => PublicKeyAlgorithm::Ed25519,
             Self::EcdsaSha2Nistp256(_) => PublicKeyAlgorithm::EcdsaSha2Nistp256,
+            Self::MlDsa44Ed25519(_) => PublicKeyAlgorithm::MlDsa44Ed25519,
         }
     }
 }
@@ -396,6 +404,7 @@ impl Encode for SshPrivateKey {
         match self {
             Self::Ed25519(key) => key.encode(buf),
             Self::EcdsaSha2Nistp256(key) => key.encode(buf),
+            Self::MlDsa44Ed25519(key) => key.encode(buf),
         }
     }
 }
@@ -422,6 +431,13 @@ impl<'a> Decode<'a> for SshPrivateKey {
                 let Decoded { value, next } = SshEcdsaKey::decode(next)?;
                 Ok(Decoded {
                     value: Self::EcdsaSha2Nistp256(value),
+                    next,
+                })
+            }
+            PublicKeyAlgorithm::MlDsa44Ed25519 => {
+                let Decoded { value, next } = SshMlDsa44Ed25519Key::decode(next)?;
+                Ok(Decoded {
+                    value: Self::MlDsa44Ed25519(value),
                     next,
                 })
             }
@@ -635,6 +651,103 @@ impl<'a> Decode<'a> for SshEd25519Key {
     }
 }
 
+/// An ML-DSA-44 and Ed25519 composite private key
+///
+/// See <https://www.rfc-editor.org/rfc/rfc10073> for the composite signature scheme.
+pub struct SshMlDsa44Ed25519Key {
+    /// The ML-DSA-44 public key followed by the Ed25519 public key
+    public: Box<[u8; Self::PUBLIC_LEN]>,
+    /// The ML-DSA-44 seed followed by the Ed25519 seed
+    seeds: Zeroizing<[u8; Self::SEEDS_LEN]>,
+}
+
+impl SshMlDsa44Ed25519Key {
+    /// Copy the seeds from a PKCS#8 v1 document
+    ///
+    /// `SEQUENCE { INTEGER 0, SEQUENCE { OID 1.3.6.1.5.5.7.6.39 }, OCTET STRING (64) }`
+    ///
+    /// The private key holds the 32-byte ML-DSA-44 seed followed by the 32-byte Ed25519
+    /// seed (RFC 10073 section 4.2). `public` is taken separately since the document
+    /// does not hold it.
+    pub fn from_pkcs8(pkcs8: &[u8], public: &[u8]) -> Result<Self, ProtoError> {
+        let Some(seeds) = pkcs8.strip_prefix(Self::PKCS8_PREFIX) else {
+            return Err(ProtoError::InvalidHostKey(
+                "unexpected mldsa44-ed25519 pkcs8 layout",
+            ));
+        };
+
+        if seeds.len() != Self::SEEDS_LEN || public.len() != Self::PUBLIC_LEN {
+            return Err(ProtoError::InvalidHostKey(
+                "unexpected mldsa44-ed25519 pkcs8 layout",
+            ));
+        }
+
+        let mut key = Self {
+            public: Box::new([0; Self::PUBLIC_LEN]),
+            seeds: Zeroizing::new([0; Self::SEEDS_LEN]),
+        };
+        key.public.copy_from_slice(public);
+        key.seeds.copy_from_slice(seeds);
+        Ok(key)
+    }
+
+    fn to_pkcs8(&self) -> Zeroizing<Vec<u8>> {
+        let mut pkcs8 = Zeroizing::new(Vec::with_capacity(
+            Self::PKCS8_PREFIX.len() + Self::SEEDS_LEN,
+        ));
+        pkcs8.extend_from_slice(Self::PKCS8_PREFIX);
+        pkcs8.extend_from_slice(&*self.seeds);
+        pkcs8
+    }
+
+    /// PKCS#8 v1 (RFC 5208) prefix for an `id-MLDSA44-Ed25519-SHA512` private key
+    /// (RFC 10073), up to the 64-byte composite private key
+    ///
+    /// `SEQUENCE { INTEGER 0, SEQUENCE { OID 1.3.6.1.5.5.7.6.39 }, OCTET STRING }`
+    pub const PKCS8_PREFIX: &'static [u8] = &[
+        0x30, 0x51, 0x02, 0x01, 0x00, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07,
+        0x06, 0x27, 0x04, 0x40,
+    ];
+
+    /// Length of the composite public key: 1312 bytes of ML-DSA-44 and 32 bytes of Ed25519
+    pub const PUBLIC_LEN: usize = 1312 + 32;
+
+    /// Length of the composite private key: two 32-byte seeds
+    pub const SEEDS_LEN: usize = 32 + 32;
+}
+
+impl Encode for SshMlDsa44Ed25519Key {
+    fn encode(&self, buf: &mut Vec<u8>) {
+        self.public.encode(buf);
+        self.seeds.encode(buf);
+    }
+}
+
+impl<'a> Decode<'a> for SshMlDsa44Ed25519Key {
+    fn decode(bytes: &'a [u8]) -> Result<Decoded<'a, Self>, ProtoError> {
+        let Decoded {
+            value: public,
+            next,
+        } = <&[u8]>::decode(bytes)?;
+
+        let Decoded { value: seeds, next } = <&[u8]>::decode(next)?;
+
+        if public.len() != Self::PUBLIC_LEN || seeds.len() != Self::SEEDS_LEN {
+            return Err(ProtoError::InvalidHostKey(
+                "invalid mldsa44-ed25519 key data",
+            ));
+        }
+
+        let mut key = Self {
+            public: Box::new([0; Self::PUBLIC_LEN]),
+            seeds: Zeroizing::new([0; Self::SEEDS_LEN]),
+        };
+        key.public.copy_from_slice(public);
+        key.seeds.copy_from_slice(seeds);
+        Ok(Decoded { value: key, next })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,8 +771,17 @@ mod tests {
     }
 
     #[test]
+    fn openssh_mldsa44_ed25519_key() {
+        let keys = OpenSshKeyV1::from_str(ML_DSA_44_ED25519_KEY).unwrap();
+        let expected = data_encoding::HEXLOWER
+            .decode(b"3051020100300a06082b0601050507062704407653e062e98ae9dc387c3c501288f4533e5369a2aec64460e702d9cd33945ad07b90c43655382ca5f565a1e5c84a7e467ce05daa8af5e0e059321382344cebce")
+            .unwrap();
+        assert_eq!(*keys.keys[0].to_pkcs8(), expected);
+    }
+
+    #[test]
     fn roundtrip_private_section() {
-        for pem in [ED25519_KEY, ECDSA_KEY] {
+        for pem in [ED25519_KEY, ECDSA_KEY, ML_DSA_44_ED25519_KEY] {
             let key = OpenSshKeyV1::from_str(pem).unwrap().keys.remove(0);
             let blob = data_encoding::BASE64
                 .decode(
@@ -691,6 +813,9 @@ mod tests {
                 SshPrivateKey::EcdsaSha2Nistp256(_) => {
                     SshPrivateKey::EcdsaSha2Nistp256(SshEcdsaKey::from_pkcs8(&pkcs8).unwrap())
                 }
+                SshPrivateKey::MlDsa44Ed25519(key) => SshPrivateKey::MlDsa44Ed25519(
+                    SshMlDsa44Ed25519Key::from_pkcs8(&pkcs8, &*key.public).unwrap(),
+                ),
             };
             let mut out = Vec::new();
             rebuilt.encode(&mut out);
@@ -714,6 +839,67 @@ bvDoWMrQa0TkDVS+CovxAHGS7wSAJnLcn4jwo7gTqVRbnZ3nl0kur0arAAAAmOhdh/voXY
 f7AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHDIWgnAKWC8DaJX
 1EN2EcPwvEq7EMtu8OhYytBrROQNVL4Ki/EAcZLvBIAmctyfiPCjuBOpVFudneeXSS6vRq
 sAAAAgGKO2KjfpVgSPRJhJ1BgluEkabR0AkVibzwFG7b9RdGQAAAAA
+-----END OPENSSH PRIVATE KEY-----
+";
+
+    // From OpenSSH regress/unittests/sshkey/testdata/mldsa44_ed25519_1
+    const ML_DSA_44_ED25519_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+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
+N0IGtleSAjMQEC
 -----END OPENSSH PRIVATE KEY-----
 ";
 }
