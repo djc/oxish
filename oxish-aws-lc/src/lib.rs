@@ -54,6 +54,11 @@ impl CryptoProvider for Provider {
 
                 Ok((Box::new(EcdsaP256SigningKey::new(key_pair)), pkcs8))
             }
+            #[cfg(all(feature = "unstable", not(feature = "fips")))]
+            PublicKeyAlgorithm::MlDsa44Ed25519 => {
+                let (key, pkcs8) = unstable::MlDsa44Ed25519SigningKey::generate(&SystemRandom)?;
+                Ok((Box::new(key), pkcs8))
+            }
             _ => Err(CryptoError::UnknownAlgorithm),
         }
     }
@@ -61,6 +66,13 @@ impl CryptoProvider for Provider {
     fn signing_key_from_pkcs8(&self, pkcs8: &[u8]) -> Result<Box<dyn SigningKey>, CryptoError> {
         // The PKCS#8 algorithm identifier distinguishes the key type; each loader
         // validates it, so try Ed25519 first and fall back to ECDSA P-256.
+        #[cfg(all(feature = "unstable", not(feature = "fips")))]
+        if pkcs8.starts_with(proto::SshMlDsa44Ed25519Key::PKCS8_PREFIX) {
+            return Ok(Box::new(unstable::MlDsa44Ed25519SigningKey::from_pkcs8(
+                pkcs8,
+            )?));
+        }
+
         if let Ok(key_pair) = Ed25519KeyPair::from_pkcs8(pkcs8) {
             return Ok(Box::new(Ed25519SigningKey::new(key_pair)));
         }
@@ -82,6 +94,10 @@ impl CryptoProvider for Provider {
             PublicKeyAlgorithm::Ed25519 => Ok(Arc::new(Ed25519VerifyingKey {
                 key: UnparsedPublicKey::new(&signature::ED25519, key.to_owned()),
             })),
+            #[cfg(all(feature = "unstable", not(feature = "fips")))]
+            PublicKeyAlgorithm::MlDsa44Ed25519 => {
+                Ok(Arc::new(unstable::MlDsa44Ed25519VerifyingKey::new(key)?))
+            }
             _ => Err(CryptoError::UnknownAlgorithm),
         }
     }
@@ -139,6 +155,8 @@ impl CryptoProvider for Provider {
                 KeyExchangeAlgorithm::Curve25519Sha256,
             ],
             public_key: &[
+                #[cfg(all(feature = "unstable", not(feature = "fips")))]
+                PublicKeyAlgorithm::MlDsa44Ed25519,
                 PublicKeyAlgorithm::EcdsaSha2Nistp256,
                 PublicKeyAlgorithm::Ed25519,
             ],
@@ -375,6 +393,145 @@ impl ActiveKeyExchange for X25519KeyExchange {
             shared_secret,
         })
     }
+}
+
+#[cfg(all(feature = "unstable", not(feature = "fips")))]
+mod unstable {
+    use aws_lc_rs::signature::{
+        ML_DSA_44, ML_DSA_44_SIGNING, ParsedPublicKey, PqdsaKeyPair, PqdsaVerifier,
+    };
+    use proto::SshMlDsa44Ed25519Key;
+
+    use super::*;
+
+    pub(super) struct MlDsa44Ed25519SigningKey {
+        mldsa: PqdsaKeyPair,
+        ed25519: Ed25519KeyPair,
+        public_key: Vec<u8>,
+    }
+
+    impl MlDsa44Ed25519SigningKey {
+        pub(super) fn generate(random: &dyn SecureRandom) -> Result<(Self, Vec<u8>), CryptoError> {
+            let mut pkcs8 = SshMlDsa44Ed25519Key::PKCS8_PREFIX.to_vec();
+            pkcs8.resize(pkcs8.len() + SshMlDsa44Ed25519Key::SEEDS_LEN, 0);
+            random.fill(&mut pkcs8[SshMlDsa44Ed25519Key::PKCS8_PREFIX.len()..])?;
+
+            let key = Self::from_pkcs8(&pkcs8).map_err(|_| CryptoError::KeyGenerationFailed)?;
+            Ok((key, pkcs8))
+        }
+
+        pub(crate) fn from_pkcs8(pkcs8: &[u8]) -> Result<Self, CryptoError> {
+            let Some(seeds) = pkcs8.strip_prefix(SshMlDsa44Ed25519Key::PKCS8_PREFIX) else {
+                return Err(CryptoError::KeyRejected);
+            };
+
+            if seeds.len() != SshMlDsa44Ed25519Key::SEEDS_LEN {
+                return Err(CryptoError::KeyRejected);
+            }
+
+            let (mldsa, ed25519) = seeds.split_at(seeds.len() / 2);
+            let mldsa = PqdsaKeyPair::from_seed(&ML_DSA_44_SIGNING, mldsa)
+                .map_err(|_| CryptoError::KeyRejected)?;
+            let ed25519 = Ed25519KeyPair::from_seed_unchecked(ed25519)
+                .map_err(|_| CryptoError::KeyRejected)?;
+
+            let mut public_key = Vec::with_capacity(SshMlDsa44Ed25519Key::PUBLIC_LEN);
+            public_key.extend_from_slice(mldsa.public_key().as_ref());
+            public_key.extend_from_slice(ed25519.public_key().as_ref());
+
+            Ok(Self {
+                mldsa,
+                ed25519,
+                public_key,
+            })
+        }
+    }
+
+    impl SigningKey for MlDsa44Ed25519SigningKey {
+        fn sign(&self, message: &[u8]) -> Vec<u8> {
+            let message = message_representative(message);
+            let mut signature = vec![0; ML_DSA_44_SIGNING.signature_len()];
+            if self
+                .mldsa
+                .sign_with_context(&message, LABEL, &mut signature)
+                .is_err()
+            {
+                return Vec::new();
+            }
+
+            signature.extend_from_slice(self.ed25519.sign(&message).as_ref());
+            signature
+        }
+
+        fn public_key(&self) -> &[u8] {
+            &self.public_key
+        }
+
+        fn algorithm(&self) -> PublicKeyAlgorithm<'static> {
+            PublicKeyAlgorithm::MlDsa44Ed25519
+        }
+    }
+
+    #[cfg(feature = "unstable")]
+    pub(crate) struct MlDsa44Ed25519VerifyingKey {
+        mldsa: PqdsaVerifier,
+        ed25519: UnparsedPublicKey<Vec<u8>>,
+    }
+
+    #[cfg(feature = "unstable")]
+    impl MlDsa44Ed25519VerifyingKey {
+        pub(crate) fn new(key: &[u8]) -> Result<Self, CryptoError> {
+            if key.len() != SshMlDsa44Ed25519Key::PUBLIC_LEN {
+                return Err(CryptoError::KeyRejected);
+            }
+
+            let (mldsa, ed25519) = key.split_at(ML_DSA_44_SIGNING.public_key_len());
+            let mldsa =
+                ParsedPublicKey::new(&ML_DSA_44, mldsa).map_err(|_| CryptoError::KeyRejected)?;
+            let mldsa = PqdsaVerifier::new(&mldsa).map_err(|_| CryptoError::KeyRejected)?;
+
+            Ok(Self {
+                mldsa,
+                ed25519: UnparsedPublicKey::new(&signature::ED25519, ed25519.to_vec()),
+            })
+        }
+    }
+
+    #[cfg(feature = "unstable")]
+    impl VerifyingKey for MlDsa44Ed25519VerifyingKey {
+        fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
+            let Some((mldsa, ed25519)) =
+                signature.split_at_checked(ML_DSA_44_SIGNING.signature_len())
+            else {
+                return Err(CryptoError::VerificationFailed);
+            };
+
+            let message = message_representative(message);
+            self.mldsa
+                .verify_with_context(&message, LABEL, mldsa)
+                .map_err(|_| CryptoError::VerificationFailed)?;
+            self.ed25519
+                .verify(&message, ed25519)
+                .map_err(|_| CryptoError::VerificationFailed)
+        }
+    }
+
+    /// Compute the message representative `M'` (RFC 10073 section 4.2)
+    ///
+    /// `M' = Prefix || Label || len(ctx) || ctx || SHA512(M)`, with an empty `ctx`.
+    fn message_representative(message: &[u8]) -> Vec<u8> {
+        let hash = digest::digest(&digest::SHA512, message);
+        let mut representative =
+            Vec::with_capacity(PREFIX.len() + LABEL.len() + 1 + hash.as_ref().len());
+        representative.extend_from_slice(PREFIX);
+        representative.extend_from_slice(LABEL);
+        representative.push(0);
+        representative.extend_from_slice(hash.as_ref());
+        representative
+    }
+
+    const PREFIX: &[u8] = b"CompositeAlgorithmSignatures2025";
+    const LABEL: &[u8] = b"COMPSIG-MLDSA44-Ed25519-SHA512";
 }
 
 struct Ed25519SigningKey {

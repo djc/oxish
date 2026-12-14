@@ -13,10 +13,15 @@ categories = ["network-programming", "cryptography"]
 [features]
 default = ["aws-lc-rs/default"]
 fips = ["aws-lc-rs/fips"]
+# Enables `ssh-mldsa44-ed25519`, which relies on unstable aws-lc-rs APIs (not with `fips`)
+unstable = ["aws-lc-rs/unstable"]
 
 [dependencies]
 aws-lc-rs = { workspace = true }
 proto = { package = "oxish-proto", version = "0.2", path = "../oxish-proto" }
+
+[dev-dependencies]
+data-encoding = { workspace = true }
 
 [lints]
 workspace = true
