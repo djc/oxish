@@ -303,6 +303,7 @@ fn fake_key(
     AuthorizedKey::from_str(
         match algorithm {
             PublicKeyAlgorithm::EcdsaSha2Nistp256 => "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBE4MlZd759Tv7GElTKPf1D0FCmDWB9LEkkWyaP3E8T0H/fKyFnA0e0yBm/XpkG9erfxrcgMkAu1CM3e19g9bZWg=",
+            PublicKeyAlgorithm::EcdsaSha2Nistp384 => "ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBH1hdA8Cjq27F0/hElvtPxR2iHDUOgFsw9b1A8r3pnR0pQkTSdNEMIoJxaKOo4HzUyQ+0qbpSX4UtwycNy8WYsNLH7dHr50nqKdW4oJ/i5oFoGHLi914XR6PewEMP93GMQ==",
             PublicKeyAlgorithm::Ed25519 => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDX+GNCeikghR3A2bLB0KmlovqxdC+BUHAfYhYGcUJxA",
             _ => return Err(CryptoError::UnknownAlgorithm),
         },
@@ -489,6 +490,7 @@ mod tests {
     #[test]
     fn parse_fake_keys() {
         fake_key(&PublicKeyAlgorithm::EcdsaSha2Nistp256, DEFAULT_PROVIDER).unwrap();
+        fake_key(&PublicKeyAlgorithm::EcdsaSha2Nistp384, DEFAULT_PROVIDER).unwrap();
         fake_key(&PublicKeyAlgorithm::Ed25519, DEFAULT_PROVIDER).unwrap();
     }
 }
