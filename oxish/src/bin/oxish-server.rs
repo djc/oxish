@@ -172,7 +172,7 @@ struct Args {
     host_key_file: Vec<PathBuf>,
     #[clap(long)]
     generate_host_key: Option<PathBuf>,
-    #[clap(long, value_parser = host_key_type, default_value = "ssh-ed25519")]
+    #[clap(long, value_parser = host_key_type, default_value = "ecdsa-sha2-nistp384")]
     host_key_type: PublicKeyAlgorithm<'static>,
     /// Path to the `oxish-session` binary (defaults to a sibling of this executable)
     #[clap(long)]
