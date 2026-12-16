@@ -6,7 +6,9 @@ use ::aws_lc_rs::{
     digest,
     kem::ML_KEM_768,
     rand,
-    signature::{self, EcdsaKeyPair, Ed25519KeyPair, KeyPair, UnparsedPublicKey},
+    signature::{
+        self, EcdsaKeyPair, EcdsaSigningAlgorithm, Ed25519KeyPair, KeyPair, UnparsedPublicKey,
+    },
 };
 use aws_lc_rs::kem::EncapsulationKey;
 use proto::{
@@ -42,18 +44,10 @@ impl CryptoProvider for Provider {
 
                 Ok((Box::new(Ed25519SigningKey::new(key_pair)), pkcs8))
             }
-            PublicKeyAlgorithm::EcdsaSha2Nistp256 => {
-                let key_pair = EcdsaKeyPair::generate(&signature::ECDSA_P256_SHA256_FIXED_SIGNING)
-                    .map_err(|_| CryptoError::KeyGenerationFailed)?;
-
-                let pkcs8 = key_pair
-                    .to_pkcs8v1()
-                    .map_err(|_| CryptoError::Unspecified)?
-                    .as_ref()
-                    .to_vec();
-
-                Ok((Box::new(EcdsaP256SigningKey::new(key_pair)), pkcs8))
-            }
+            PublicKeyAlgorithm::EcdsaSha2Nistp256 => EcdsaSigningKey::generate(
+                &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+                PublicKeyAlgorithm::EcdsaSha2Nistp256,
+            ),
             #[cfg(all(feature = "unstable", not(feature = "fips")))]
             PublicKeyAlgorithm::MlDsa44Ed25519 => {
                 let (key, pkcs8) = unstable::CompositeSigningKey::generate(
@@ -90,7 +84,10 @@ impl CryptoProvider for Provider {
 
         let key_pair = EcdsaKeyPair::from_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8)
             .map_err(|_| CryptoError::KeyRejected)?;
-        Ok(Box::new(EcdsaP256SigningKey::new(key_pair)))
+        Ok(Box::new(EcdsaSigningKey::new(
+            key_pair,
+            PublicKeyAlgorithm::EcdsaSha2Nistp256,
+        )))
     }
 
     fn verifying_key(
@@ -99,7 +96,7 @@ impl CryptoProvider for Provider {
         algorithm: &PublicKeyAlgorithm<'_>,
     ) -> Result<Arc<dyn VerifyingKey>, CryptoError> {
         match algorithm {
-            PublicKeyAlgorithm::EcdsaSha2Nistp256 => Ok(Arc::new(EcdsaP256VerifyingKey {
+            PublicKeyAlgorithm::EcdsaSha2Nistp256 => Ok(Arc::new(EcdsaVerifyingKey {
                 key: UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, key.to_owned()),
             })),
             PublicKeyAlgorithm::Ed25519 => Ok(Arc::new(Ed25519VerifyingKey {
@@ -716,26 +713,45 @@ impl SigningKey for Ed25519SigningKey {
     }
 }
 
-struct EcdsaP256SigningKey {
+struct EcdsaSigningKey {
     key_pair: EcdsaKeyPair,
     public_key: Vec<u8>,
+    algorithm: PublicKeyAlgorithm<'static>,
 }
 
-impl EcdsaP256SigningKey {
-    fn new(key_pair: EcdsaKeyPair) -> Self {
+impl EcdsaSigningKey {
+    fn generate(
+        signing: &'static EcdsaSigningAlgorithm,
+        algorithm: PublicKeyAlgorithm<'static>,
+    ) -> Result<(Box<dyn SigningKey>, Vec<u8>), CryptoError> {
+        let key_pair =
+            EcdsaKeyPair::generate(signing).map_err(|_| CryptoError::KeyGenerationFailed)?;
+
+        let pkcs8 = key_pair
+            .to_pkcs8v1()
+            .map_err(|_| CryptoError::Unspecified)?
+            .as_ref()
+            .to_vec();
+
+        Ok((Box::new(Self::new(key_pair, algorithm)), pkcs8))
+    }
+
+    fn new(key_pair: EcdsaKeyPair, algorithm: PublicKeyAlgorithm<'static>) -> Self {
         // `public_key()` returns the point in X9.62 uncompressed form.
         let public_key = key_pair.public_key().as_ref().to_vec();
         Self {
             key_pair,
             public_key,
+            algorithm,
         }
     }
 }
 
-impl SigningKey for EcdsaP256SigningKey {
+impl SigningKey for EcdsaSigningKey {
     fn sign(&self, message: &[u8]) -> Vec<u8> {
-        // The fixed-format algorithm yields a 64-byte `r || s` signature; the SSH mpint framing
-        // is applied by the protocol layer. aws-lc-rs ignores the supplied RNG for ECDSA signing.
+        // The fixed-format algorithm yields a fixed-length `r || s` signature; the SSH mpint
+        // framing is applied by the protocol layer. aws-lc-rs ignores the supplied RNG for
+        // ECDSA signing.
         match self.key_pair.sign(&rand::SystemRandom::new(), message) {
             Ok(signature) => signature.as_ref().to_vec(),
             Err(_) => Vec::new(),
@@ -747,15 +763,15 @@ impl SigningKey for EcdsaP256SigningKey {
     }
 
     fn algorithm(&self) -> PublicKeyAlgorithm<'static> {
-        PublicKeyAlgorithm::EcdsaSha2Nistp256
+        self.algorithm.clone()
     }
 }
 
-struct EcdsaP256VerifyingKey {
+struct EcdsaVerifyingKey {
     key: UnparsedPublicKey<Vec<u8>>,
 }
 
-impl VerifyingKey for EcdsaP256VerifyingKey {
+impl VerifyingKey for EcdsaVerifyingKey {
     fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
         self.key
             .verify(message, signature)
