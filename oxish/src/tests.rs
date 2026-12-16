@@ -48,6 +48,7 @@ async fn openssh_keygen_agrees() {
         for (algorithm, name) in [
             (PublicKeyAlgorithm::Ed25519, "ssh-ed25519"),
             (PublicKeyAlgorithm::EcdsaSha2Nistp256, "ecdsa-sha2-nistp256"),
+            (PublicKeyAlgorithm::EcdsaSha2Nistp384, "ecdsa-sha2-nistp384"),
         ] {
             let (key, pkcs8) = provider.generate_signing_key(&algorithm).unwrap();
             let pkcs8 = Zeroizing::new(pkcs8);
@@ -112,6 +113,30 @@ async fn handshake_ecdsa_graviola() {
     handshake(
         graviola::DEFAULT_PROVIDER,
         PublicKeyAlgorithm::EcdsaSha2Nistp256,
+    )
+    .await
+    .unwrap();
+}
+
+/// Exercise an ecdsa-sha2-nistp384 host and client key against the aws-lc-rs provider
+#[cfg(feature = "aws-lc")]
+#[tokio::test]
+async fn handshake_ecdsa_p384_aws_lc() {
+    handshake(
+        aws_lc::DEFAULT_PROVIDER,
+        PublicKeyAlgorithm::EcdsaSha2Nistp384,
+    )
+    .await
+    .unwrap();
+}
+
+/// Exercise an ecdsa-sha2-nistp384 host and client key against the graviola provider
+#[cfg(feature = "graviola")]
+#[tokio::test]
+async fn handshake_ecdsa_p384_graviola() {
+    handshake(
+        graviola::DEFAULT_PROVIDER,
+        PublicKeyAlgorithm::EcdsaSha2Nistp384,
     )
     .await
     .unwrap();
@@ -694,6 +719,7 @@ async fn store(
         .arg("-q") // quiet: suppress the interactive progress output
         .args(match algorithm {
             PublicKeyAlgorithm::EcdsaSha2Nistp256 => &["-t", "ecdsa", "-b", "256"],
+            PublicKeyAlgorithm::EcdsaSha2Nistp384 => &["-t", "ecdsa", "-b", "384"],
             PublicKeyAlgorithm::Ed25519 => &["-t", "ed25519"][..],
             _ => panic!("unsupported key type for ssh-keygen: {algorithm:?}"),
         }) // key type (and size, where applicable)

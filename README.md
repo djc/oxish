@@ -33,6 +33,7 @@ If any features you need are missing, please open an issue or submit a pull requ
 - Public key:
   - [`ed25519`](https://www.rfc-editor.org/rfc/rfc8709)
   - [`ecdsa-sha2-nistp256`](https://www.rfc-editor.org/rfc/rfc5656)
+  - [`ecdsa-sha2-nistp384`](https://www.rfc-editor.org/rfc/rfc5656)
 - Encryption:
   - [`aes128-gcm@openssh.com`](https://www.rfc-editor.org/rfc/rfc5647)
 
