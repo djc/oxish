@@ -2,11 +2,11 @@ use std::sync::Arc;
 
 use graviola::{
     aead::AesGcm,
-    hashing::{Hash as GHash, HashContext as GHashContext, Sha256 as GSha256},
+    hashing::{Hash as GHash, HashContext as GHashContext, Sha256 as GSha256, Sha384 as GSha384},
     key_agreement::{mlkem768, x25519},
     random,
     signing::{
-        ecdsa::{self, Curve, P256},
+        ecdsa::{self, Curve, P256, P384},
         eddsa::{Ed25519SigningKey, Ed25519VerifyingKey as GEd25519VerifyingKey},
     },
 };
@@ -47,18 +47,23 @@ impl CryptoProvider for Provider {
                 Ok((Box::new(Ed25519Key::new(key)), pkcs8))
             }
             PublicKeyAlgorithm::EcdsaSha2Nistp256 => EcdsaKey::<P256>::generate(),
+            PublicKeyAlgorithm::EcdsaSha2Nistp384 => EcdsaKey::<P384>::generate(),
             _ => Err(CryptoError::UnknownAlgorithm),
         }
     }
 
     fn signing_key_from_pkcs8(&self, pkcs8: &[u8]) -> Result<Box<dyn SigningKey>, CryptoError> {
         // The PKCS#8 algorithm identifier distinguishes the key type; each loader
-        // validates it, so try Ed25519 first and fall back to ECDSA P-256.
+        // validates it, so try Ed25519 first and fall back to ECDSA P-256 and P-384.
         if let Ok(key) = Ed25519SigningKey::from_pkcs8_der(pkcs8) {
             return Ok(Box::new(Ed25519Key::new(key)));
         }
 
-        let key = ecdsa::SigningKey::<P256>::from_pkcs8_der(pkcs8)
+        if let Ok(key) = ecdsa::SigningKey::<P256>::from_pkcs8_der(pkcs8) {
+            return Ok(Box::new(EcdsaKey::new(key)));
+        }
+
+        let key = ecdsa::SigningKey::<P384>::from_pkcs8_der(pkcs8)
             .map_err(|_| CryptoError::KeyRejected)?;
         Ok(Box::new(EcdsaKey::new(key)))
     }
@@ -71,6 +76,10 @@ impl CryptoProvider for Provider {
         match algorithm {
             PublicKeyAlgorithm::EcdsaSha2Nistp256 => Ok(Arc::new(EcdsaVerifyingKey(
                 ecdsa::VerifyingKey::<P256>::from_x962_uncompressed(key)
+                    .map_err(|_| CryptoError::KeyRejected)?,
+            ))),
+            PublicKeyAlgorithm::EcdsaSha2Nistp384 => Ok(Arc::new(EcdsaVerifyingKey(
+                ecdsa::VerifyingKey::<P384>::from_x962_uncompressed(key)
                     .map_err(|_| CryptoError::KeyRejected)?,
             ))),
             PublicKeyAlgorithm::Ed25519 => Ok(Arc::new(Ed25519VerifyingKey(
@@ -134,6 +143,7 @@ impl CryptoProvider for Provider {
             ],
             public_key: &[
                 PublicKeyAlgorithm::EcdsaSha2Nistp256,
+                PublicKeyAlgorithm::EcdsaSha2Nistp384,
                 PublicKeyAlgorithm::Ed25519,
             ],
             encryption: &[EncryptionAlgorithm::Aes128Gcm],
@@ -457,8 +467,20 @@ impl EcdsaCurve for P256 {
     }
 }
 
+impl EcdsaCurve for P384 {
+    type Hash = GSha384;
+
+    fn public_key(key: &ecdsa::SigningKey<Self>) -> Vec<u8> {
+        key.private_key.public_key_uncompressed().to_vec()
+    }
+
+    fn algorithm() -> PublicKeyAlgorithm<'static> {
+        PublicKeyAlgorithm::EcdsaSha2Nistp384
+    }
+}
+
 /// Length of the fixed-length `r || s` signature on the largest supported curve
-const MAX_ECDSA_SIGNATURE_LEN: usize = 64;
+const MAX_ECDSA_SIGNATURE_LEN: usize = 96;
 
 struct Ed25519VerifyingKey(GEd25519VerifyingKey);
 
