@@ -62,6 +62,14 @@ impl CryptoProvider for Provider {
                 )?;
                 Ok((Box::new(key), pkcs8))
             }
+            #[cfg(all(feature = "unstable", not(feature = "fips")))]
+            PublicKeyAlgorithm::MlDsa87P384 => {
+                let (key, pkcs8) = unstable::CompositeSigningKey::generate(
+                    unstable::Composite::MlDsa87P384,
+                    &SystemRandom,
+                )?;
+                Ok((Box::new(key), pkcs8))
+            }
             _ => Err(CryptoError::UnknownAlgorithm),
         }
     }
@@ -101,6 +109,11 @@ impl CryptoProvider for Provider {
             PublicKeyAlgorithm::MlDsa44Ed25519 => Ok(Arc::new(
                 unstable::CompositeVerifyingKey::new(unstable::Composite::MlDsa44Ed25519, key)?,
             )),
+            #[cfg(all(feature = "unstable", not(feature = "fips")))]
+            PublicKeyAlgorithm::MlDsa87P384 => Ok(Arc::new(unstable::CompositeVerifyingKey::new(
+                unstable::Composite::MlDsa87P384,
+                key,
+            )?)),
             _ => Err(CryptoError::UnknownAlgorithm),
         }
     }
@@ -160,6 +173,8 @@ impl CryptoProvider for Provider {
             public_key: &[
                 #[cfg(all(feature = "unstable", not(feature = "fips")))]
                 PublicKeyAlgorithm::MlDsa44Ed25519,
+                #[cfg(all(feature = "unstable", not(feature = "fips")))]
+                PublicKeyAlgorithm::MlDsa87P384,
                 PublicKeyAlgorithm::EcdsaSha2Nistp256,
                 PublicKeyAlgorithm::Ed25519,
             ],
@@ -400,11 +415,15 @@ impl ActiveKeyExchange for X25519KeyExchange {
 
 #[cfg(all(feature = "unstable", not(feature = "fips")))]
 mod unstable {
-    use aws_lc_rs::signature::{
-        ML_DSA_44, ML_DSA_44_SIGNING, ParsedPublicKey, PqdsaKeyPair, PqdsaSigningAlgorithm,
-        PqdsaVerificationAlgorithm, PqdsaVerifier, VerificationAlgorithm,
+    use aws_lc_rs::{
+        encoding::AsBigEndian,
+        signature::{
+            ECDSA_P384_SHA384_FIXED, ECDSA_P384_SHA384_FIXED_SIGNING, ML_DSA_44, ML_DSA_44_SIGNING,
+            ML_DSA_87, ML_DSA_87_SIGNING, ParsedPublicKey, PqdsaKeyPair, PqdsaSigningAlgorithm,
+            PqdsaVerificationAlgorithm, PqdsaVerifier, VerificationAlgorithm,
+        },
     };
-    use proto::SshMlDsa44Ed25519Key;
+    use proto::{SshMlDsa44Ed25519Key, SshMlDsa87P384Key};
 
     use super::*;
 
@@ -426,6 +445,21 @@ mod unstable {
                 Composite::MlDsa44Ed25519 => {
                     pkcs8.resize(start + SshMlDsa44Ed25519Key::SEEDS_LEN, 0);
                     random.fill(&mut pkcs8[start..])?;
+                }
+                Composite::MlDsa87P384 => {
+                    pkcs8.resize(start + MLDSA_SEED_LEN, 0);
+                    random.fill(&mut pkcs8[start..])?;
+
+                    let ecdsa = EcdsaKeyPair::generate(&ECDSA_P384_SHA384_FIXED_SIGNING)
+                        .map_err(|_| CryptoError::KeyGenerationFailed)?;
+                    let scalar = ecdsa
+                        .private_key()
+                        .as_be_bytes()
+                        .map_err(|_| CryptoError::KeyGenerationFailed)?;
+
+                    pkcs8.extend_from_slice(SshMlDsa87P384Key::PKCS8_MIDDLE);
+                    pkcs8.extend_from_slice(scalar.as_ref());
+                    pkcs8.extend_from_slice(SshMlDsa87P384Key::PKCS8_SUFFIX);
                 }
             }
 
@@ -450,12 +484,17 @@ mod unstable {
                     Ed25519KeyPair::from_seed_unchecked(classic)
                         .map_err(|_| CryptoError::KeyRejected)?,
                 ),
+                Composite::MlDsa87P384 => ClassicKeyPair::EcdsaP384(
+                    EcdsaKeyPair::from_private_key_der(&ECDSA_P384_SHA384_FIXED_SIGNING, classic)
+                        .map_err(|_| CryptoError::KeyRejected)?,
+                ),
             };
 
             let mut public_key = Vec::with_capacity(composite.public_len());
             public_key.extend_from_slice(mldsa.public_key().as_ref());
             public_key.extend_from_slice(match &classic {
                 ClassicKeyPair::Ed25519(key) => key.public_key().as_ref(),
+                ClassicKeyPair::EcdsaP384(key) => key.public_key().as_ref(),
             });
 
             Ok(Self {
@@ -483,6 +522,15 @@ mod unstable {
                 ClassicKeyPair::Ed25519(key) => {
                     signature.extend_from_slice(key.sign(&message).as_ref())
                 }
+                // The fixed-format algorithm yields a 96-byte `r || s` signature; the SSH mpint
+                // framing is applied by the protocol layer. aws-lc-rs ignores the supplied RNG
+                // for ECDSA signing.
+                ClassicKeyPair::EcdsaP384(key) => {
+                    match key.sign(&rand::SystemRandom::new(), &message) {
+                        Ok(ecdsa) => signature.extend_from_slice(ecdsa.as_ref()),
+                        Err(_) => return Vec::new(),
+                    }
+                }
             }
 
             signature
@@ -499,6 +547,7 @@ mod unstable {
 
     enum ClassicKeyPair {
         Ed25519(Ed25519KeyPair),
+        EcdsaP384(EcdsaKeyPair),
     }
 
     pub(super) struct CompositeVerifyingKey {
@@ -548,15 +597,18 @@ mod unstable {
     #[derive(Clone, Copy)]
     pub(super) enum Composite {
         MlDsa44Ed25519,
+        MlDsa87P384,
     }
 
     impl Composite {
         /// Identify the algorithm from a PKCS#8 document and return its composite private key
         pub(super) fn from_pkcs8(pkcs8: &[u8]) -> Option<(Self, &[u8])> {
-            [Self::MlDsa44Ed25519].into_iter().find_map(|composite| {
-                let private = pkcs8.strip_prefix(composite.pkcs8_prefix())?;
-                Some((composite, private))
-            })
+            [Self::MlDsa44Ed25519, Self::MlDsa87P384]
+                .into_iter()
+                .find_map(|composite| {
+                    let private = pkcs8.strip_prefix(composite.pkcs8_prefix())?;
+                    Some((composite, private))
+                })
         }
 
         /// Compute the message representative `M'` (RFC 10073 section 4.2)
@@ -577,48 +629,56 @@ mod unstable {
         fn mldsa_signing(self) -> &'static PqdsaSigningAlgorithm {
             match self {
                 Self::MlDsa44Ed25519 => &ML_DSA_44_SIGNING,
+                Self::MlDsa87P384 => &ML_DSA_87_SIGNING,
             }
         }
 
         fn mldsa_verification(self) -> &'static PqdsaVerificationAlgorithm {
             match self {
                 Self::MlDsa44Ed25519 => &ML_DSA_44,
+                Self::MlDsa87P384 => &ML_DSA_87,
             }
         }
 
         fn classic_verification(self) -> &'static dyn VerificationAlgorithm {
             match self {
                 Self::MlDsa44Ed25519 => &signature::ED25519,
+                Self::MlDsa87P384 => &ECDSA_P384_SHA384_FIXED,
             }
         }
 
         fn label(self) -> &'static [u8] {
             match self {
                 Self::MlDsa44Ed25519 => b"COMPSIG-MLDSA44-Ed25519-SHA512",
+                Self::MlDsa87P384 => b"COMPSIG-MLDSA87-ECDSA-P384-SHA512",
             }
         }
 
         fn pkcs8_prefix(self) -> &'static [u8] {
             match self {
                 Self::MlDsa44Ed25519 => SshMlDsa44Ed25519Key::PKCS8_PREFIX,
+                Self::MlDsa87P384 => SshMlDsa87P384Key::PKCS8_PREFIX,
             }
         }
 
         fn private_len(self) -> usize {
             match self {
                 Self::MlDsa44Ed25519 => SshMlDsa44Ed25519Key::SEEDS_LEN,
+                Self::MlDsa87P384 => SshMlDsa87P384Key::PRIVATE_LEN,
             }
         }
 
         fn public_len(self) -> usize {
             match self {
                 Self::MlDsa44Ed25519 => SshMlDsa44Ed25519Key::PUBLIC_LEN,
+                Self::MlDsa87P384 => SshMlDsa87P384Key::PUBLIC_LEN,
             }
         }
 
         fn algorithm(self) -> PublicKeyAlgorithm<'static> {
             match self {
                 Self::MlDsa44Ed25519 => PublicKeyAlgorithm::MlDsa44Ed25519,
+                Self::MlDsa87P384 => PublicKeyAlgorithm::MlDsa87P384,
             }
         }
     }
