@@ -4,7 +4,7 @@ use std::{borrow::Cow, sync::Arc};
 use tracing::{debug, warn};
 
 use crate::{
-    Decode, Decoded, Encode, IncomingPacket, MessageType, ProtoError,
+    Decode, Decoded, Encode, IncomingPacket, MessageType, ProtoError, SshMlDsa87P384Key,
     crypto::{CryptoProvider, VerifyingKey},
     named::{MethodName, Named, OutgoingNameList, PublicKeyAlgorithm, ServiceName},
 };
@@ -96,6 +96,29 @@ impl AuthorizedKey {
                 }
 
                 let Ok(key) = provider.verifying_key(value, &algorithm) else {
+                    debug!("failed to build verifying key");
+                    return None;
+                };
+
+                key
+            }
+            PublicKeyAlgorithm::MlDsa87P384 => {
+                let Ok(Decoded { value, next }) = <&[u8]>::decode(next) else {
+                    debug!("invalid public key data");
+                    return None;
+                };
+
+                if !next.is_empty() {
+                    debug!(?algorithm, "trailing data after public key");
+                    return None;
+                }
+
+                let Some(value) = SshMlDsa87P384Key::decode_public(value) else {
+                    debug!("invalid public key data");
+                    return None;
+                };
+
+                let Ok(key) = provider.verifying_key(&*value, &algorithm) else {
                     debug!("failed to build verifying key");
                     return None;
                 };
@@ -446,35 +469,29 @@ impl Signature<'_> {
     pub fn encode(self) -> Result<EncodedSignature, ProtoError> {
         Ok(EncodedSignature(match &self.algorithm {
             PublicKeyAlgorithm::EcdsaSha2Nistp256 => {
-                let Decoded {
-                    value: r,
-                    next: rest,
-                } = <&[u8]>::decode(self.signature_blob)?;
-
-                let Decoded { value: s, next } = <&[u8]>::decode(rest)?;
-                if !next.is_empty() {
-                    return Err(ProtoError::InvalidPacket(
-                        "extra data after ECDSA signature components",
-                    ));
-                }
-
                 let mut fixed = [0u8; 64];
-                if mpint_to_fixed(r, &mut fixed[..64 / 2]).is_none() {
-                    return Err(ProtoError::InvalidPacket(
-                        "failure to decode r in ECDSA signature",
-                    ));
-                }
-
-                if mpint_to_fixed(s, &mut fixed[64 / 2..]).is_none() {
-                    return Err(ProtoError::InvalidPacket(
-                        "failure to decode s in ECDSA signature",
-                    ));
-                }
-
+                ecdsa_to_fixed(self.signature_blob, &mut fixed)?;
                 fixed.to_vec()
             }
             PublicKeyAlgorithm::Ed25519 | PublicKeyAlgorithm::MlDsa44Ed25519 => {
                 self.signature_blob.to_vec()
+            }
+            PublicKeyAlgorithm::MlDsa87P384 => {
+                // draft-ietf-sshm-composite-sigs section 4.2.2.2: the ML-DSA-87 signature
+                // followed by the ECDSA signature as `mpint r || mpint s`
+                let Some((mldsa, ecdsa)) = self
+                    .signature_blob
+                    .split_at_checked(SshMlDsa87P384Key::MLDSA_SIGNATURE_LEN)
+                else {
+                    return Err(ProtoError::InvalidPacket(
+                        "truncated ML-DSA-87 signature component",
+                    ));
+                };
+
+                let mut fixed = vec![0u8; mldsa.len() + 96];
+                fixed[..mldsa.len()].copy_from_slice(mldsa);
+                ecdsa_to_fixed(ecdsa, &mut fixed[mldsa.len()..])?;
+                fixed
             }
             algorithm => {
                 warn!(
@@ -487,6 +504,38 @@ impl Signature<'_> {
             }
         }))
     }
+}
+
+/// Convert an ECDSA signature blob (`mpint r || mpint s`) to the fixed-width `r || s` form
+///
+/// See <https://www.rfc-editor.org/rfc/rfc5656#section-3.1.2>.
+fn ecdsa_to_fixed(blob: &[u8], fixed: &mut [u8]) -> Result<(), ProtoError> {
+    let Decoded {
+        value: r,
+        next: rest,
+    } = <&[u8]>::decode(blob)?;
+
+    let Decoded { value: s, next } = <&[u8]>::decode(rest)?;
+    if !next.is_empty() {
+        return Err(ProtoError::InvalidPacket(
+            "extra data after ECDSA signature components",
+        ));
+    }
+
+    let (fixed_r, fixed_s) = fixed.split_at_mut(fixed.len() / 2);
+    if mpint_to_fixed(r, fixed_r).is_none() {
+        return Err(ProtoError::InvalidPacket(
+            "failure to decode r in ECDSA signature",
+        ));
+    }
+
+    if mpint_to_fixed(s, fixed_s).is_none() {
+        return Err(ProtoError::InvalidPacket(
+            "failure to decode s in ECDSA signature",
+        ));
+    }
+
+    Ok(())
 }
 
 /// Convert an SSH mpint to a fixed-width big-endian representation
@@ -723,6 +772,34 @@ mod tests {
                 "unexpected result for options {options:?}",
             );
         }
+    }
+
+    #[test]
+    fn mldsa87_p384_signature() {
+        // The ML-DSA-87 signature, then `r` with a padding byte and `s` with leading zeros
+        // stripped.
+        let mut blob = vec![0x5a; 4627];
+        blob.extend([0, 0, 0, 49, 0x00, 0x80]);
+        blob.extend([0x11; 47]);
+        blob.extend([0, 0, 0, 2, 0x05, 0x06]);
+
+        let signature = Signature {
+            algorithm: PublicKeyAlgorithm::MlDsa87P384,
+            signature_blob: &blob,
+        };
+
+        let mut expected = vec![0x5a; 4627];
+        expected.push(0x80);
+        expected.extend([0x11; 47]);
+        expected.extend([0; 46]);
+        expected.extend([0x05, 0x06]);
+        assert_eq!(signature.encode().unwrap().0, expected);
+
+        let truncated = Signature {
+            algorithm: PublicKeyAlgorithm::MlDsa87P384,
+            signature_blob: &blob[..4626],
+        };
+        assert!(truncated.encode().is_err());
     }
 
     const KEY: &str =

@@ -19,7 +19,7 @@ use crypto::CryptoError;
 mod host_keys;
 pub use host_keys::{
     HostKeys, OpenSshKeyV1, ServerHostKey, SessionHostKey, SshEcdsaKey, SshEd25519Key,
-    SshMlDsa44Ed25519Key, SshPrivateKey, pem_encode,
+    SshMlDsa44Ed25519Key, SshMlDsa87P384Key, SshPrivateKey, pem_encode,
 };
 mod io;
 pub use io::{PacketHeader, ReadState, WriteState};

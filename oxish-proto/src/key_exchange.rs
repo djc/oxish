@@ -10,7 +10,7 @@ use crate::{
         CryptoError, CryptoProvider, Digest, HandshakeBuffer, HandshakeHash, KeyDerivation,
         KeySourceSide, OpeningKey, SealingKey, SharedSecret, SigningKey,
     },
-    host_keys::{HostKeys, ServerHostKey, SessionHostKey},
+    host_keys::{HostKeys, ServerHostKey, SessionHostKey, SshMlDsa87P384Key},
     named::{
         CompressionAlgorithm, EncryptionAlgorithm, ExtensionId, ExtensionName, IncomingNameList,
         KeyExchangeAlgorithm, KeyExchangeAlgorithmOrExtensionId, Language, MacAlgorithm,
@@ -793,13 +793,16 @@ impl Encode for TaggedPublicKey<'_> {
         buf.extend([0; 4]);
         algorithm.encode(buf);
 
-        // RFC 5656 section 3.1: an ECDSA public key blob carries the curve
-        // identifier between the algorithm name and the point `Q`.
-        if matches!(algorithm, PublicKeyAlgorithm::EcdsaSha2Nistp256) {
-            "nistp256".as_bytes().encode(buf);
+        match algorithm {
+            // RFC 5656 section 3.1: an ECDSA public key blob carries the curve
+            // identifier between the algorithm name and the point `Q`.
+            PublicKeyAlgorithm::EcdsaSha2Nistp256 => {
+                "nistp256".as_bytes().encode(buf);
+                key.encode(buf);
+            }
+            PublicKeyAlgorithm::MlDsa87P384 => SshMlDsa87P384Key::encode_public(key, buf),
+            _ => key.encode(buf),
         }
-
-        key.encode(buf);
         let len = (buf.len() - start - 4) as u32;
         if let Some(dst) = buf.get_mut(start..start + 4) {
             dst.copy_from_slice(&len.to_be_bytes());
@@ -839,6 +842,19 @@ impl Encode for TaggedSignature<'_> {
             }
             PublicKeyAlgorithm::Ed25519 | PublicKeyAlgorithm::MlDsa44Ed25519 => {
                 signature.as_slice().encode(buf)
+            }
+            // draft-ietf-sshm-composite-sigs section 4.2.2.2: the ML-DSA-87 signature
+            // followed by the ECDSA signature as `mpint r || mpint s`. The signing key
+            // hands us the ML-DSA-87 signature followed by the fixed-length `r || s`.
+            PublicKeyAlgorithm::MlDsa87P384 => {
+                let (mldsa, ecdsa) =
+                    signature.split_at(signature.len().min(SshMlDsa87P384Key::MLDSA_SIGNATURE_LEN));
+                let mut blob = Vec::with_capacity(signature.len() + 2 * 5);
+                blob.extend_from_slice(mldsa);
+                let (r, s) = ecdsa.split_at(ecdsa.len() / 2);
+                encode_mpint(r, &mut blob);
+                encode_mpint(s, &mut blob);
+                blob.encode(buf);
             }
             PublicKeyAlgorithm::Unknown(_) => {
                 unreachable!("unknown algorithm should not be used for signing")
@@ -1184,6 +1200,81 @@ mod tests {
 
         let (blob, next) = decode_string(next);
         assert_eq!(blob, signature);
+        assert!(next.is_empty());
+    }
+
+    #[test]
+    fn mldsa87_p384_signature_framing() {
+        // `r` has its top bit set (needs padding); `s` has leading zeros (stripped).
+        let mut signature = [0x5au8; 4627 + 96];
+        signature[4627] = 0x80;
+        signature[4627 + 48] = 0x00;
+        signature[4627 + 49] = 0x05;
+
+        let tagged = TaggedSignature {
+            algorithm: PublicKeyAlgorithm::MlDsa87P384,
+            signature: signature.to_vec(),
+        };
+
+        let mut buf = Vec::new();
+        tagged.encode(&mut buf);
+
+        let (inner, next) = decode_string(&buf);
+        assert!(next.is_empty());
+
+        let (name, next) = decode_string(inner);
+        assert_eq!(name, b"ssh-mldsa87-p384");
+
+        // The ML-DSA-87 signature is followed by `mpint r || mpint s`.
+        let (blob, next) = decode_string(next);
+        assert!(next.is_empty());
+
+        let (mldsa, ecdsa) = blob.split_at(4627);
+        assert_eq!(mldsa, &signature[..4627]);
+
+        let (r, next) = decode_string(ecdsa);
+        let (s, next) = decode_string(next);
+        assert!(next.is_empty());
+
+        let mut expected_r = vec![0x00, 0x80];
+        expected_r.extend([0x5a; 47]);
+        assert_eq!(r, expected_r);
+
+        let mut expected_s = vec![0x05];
+        expected_s.extend([0x5a; 46]);
+        assert_eq!(s, expected_s);
+    }
+
+    #[test]
+    fn mldsa87_p384_public_key_framing() {
+        // The ML-DSA-87 public key followed by a stand-in uncompressed point.
+        let mut key = vec![0x07; 2592];
+        key.push(0x04);
+        key.extend([0x42; 96]);
+
+        let tagged = TaggedPublicKey {
+            algorithm: PublicKeyAlgorithm::MlDsa87P384,
+            key: Cow::Borrowed(&key),
+        };
+
+        let mut buf = Vec::new();
+        tagged.encode(&mut buf);
+
+        let (inner, next) = decode_string(&buf);
+        assert!(next.is_empty());
+
+        let (name, next) = decode_string(inner);
+        assert_eq!(name, b"ssh-mldsa87-p384");
+
+        // The point `Q` is carried as a string after the ML-DSA-87 public key.
+        let (value, next) = decode_string(next);
+        assert!(next.is_empty());
+
+        let (mldsa, next) = value.split_at(2592);
+        assert_eq!(mldsa, &key[..2592]);
+
+        let (q, next) = decode_string(next);
+        assert_eq!(q, &key[2592..]);
         assert!(next.is_empty());
     }
 
