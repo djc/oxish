@@ -13,7 +13,7 @@ categories = ["network-programming", "cryptography"]
 [features]
 default = ["aws-lc-rs/default"]
 fips = ["aws-lc-rs/fips"]
-# Enables `ssh-mldsa44-ed25519`, which relies on unstable aws-lc-rs APIs (not with `fips`)
+# Enables `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384`, which rely on unstable aws-lc-rs APIs (not with `fips`)
 unstable = ["aws-lc-rs/unstable"]
 
 [dependencies]
