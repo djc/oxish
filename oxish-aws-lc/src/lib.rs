@@ -48,6 +48,10 @@ impl CryptoProvider for Provider {
                 &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
                 PublicKeyAlgorithm::EcdsaSha2Nistp256,
             ),
+            PublicKeyAlgorithm::EcdsaSha2Nistp384 => EcdsaSigningKey::generate(
+                &signature::ECDSA_P384_SHA384_FIXED_SIGNING,
+                PublicKeyAlgorithm::EcdsaSha2Nistp384,
+            ),
             #[cfg(all(feature = "unstable", not(feature = "fips")))]
             PublicKeyAlgorithm::MlDsa44Ed25519 => {
                 let (key, pkcs8) = unstable::CompositeSigningKey::generate(
@@ -70,7 +74,7 @@ impl CryptoProvider for Provider {
 
     fn signing_key_from_pkcs8(&self, pkcs8: &[u8]) -> Result<Box<dyn SigningKey>, CryptoError> {
         // The PKCS#8 algorithm identifier distinguishes the key type; each loader
-        // validates it, so try Ed25519 first and fall back to ECDSA P-256.
+        // validates it, so try Ed25519 first and fall back to ECDSA P-256 and P-384.
         #[cfg(all(feature = "unstable", not(feature = "fips")))]
         if let Some((composite, private)) = unstable::Composite::from_pkcs8(pkcs8) {
             return Ok(Box::new(unstable::CompositeSigningKey::new(
@@ -82,11 +86,20 @@ impl CryptoProvider for Provider {
             return Ok(Box::new(Ed25519SigningKey::new(key_pair)));
         }
 
-        let key_pair = EcdsaKeyPair::from_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8)
+        if let Ok(key_pair) =
+            EcdsaKeyPair::from_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8)
+        {
+            return Ok(Box::new(EcdsaSigningKey::new(
+                key_pair,
+                PublicKeyAlgorithm::EcdsaSha2Nistp256,
+            )));
+        }
+
+        let key_pair = EcdsaKeyPair::from_pkcs8(&signature::ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8)
             .map_err(|_| CryptoError::KeyRejected)?;
         Ok(Box::new(EcdsaSigningKey::new(
             key_pair,
-            PublicKeyAlgorithm::EcdsaSha2Nistp256,
+            PublicKeyAlgorithm::EcdsaSha2Nistp384,
         )))
     }
 
@@ -98,6 +111,9 @@ impl CryptoProvider for Provider {
         match algorithm {
             PublicKeyAlgorithm::EcdsaSha2Nistp256 => Ok(Arc::new(EcdsaVerifyingKey {
                 key: UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, key.to_owned()),
+            })),
+            PublicKeyAlgorithm::EcdsaSha2Nistp384 => Ok(Arc::new(EcdsaVerifyingKey {
+                key: UnparsedPublicKey::new(&signature::ECDSA_P384_SHA384_FIXED, key.to_owned()),
             })),
             PublicKeyAlgorithm::Ed25519 => Ok(Arc::new(Ed25519VerifyingKey {
                 key: UnparsedPublicKey::new(&signature::ED25519, key.to_owned()),
@@ -173,6 +189,7 @@ impl CryptoProvider for Provider {
                 #[cfg(all(feature = "unstable", not(feature = "fips")))]
                 PublicKeyAlgorithm::MlDsa87P384,
                 PublicKeyAlgorithm::EcdsaSha2Nistp256,
+                PublicKeyAlgorithm::EcdsaSha2Nistp384,
                 PublicKeyAlgorithm::Ed25519,
             ],
             encryption: &[EncryptionAlgorithm::Aes128Gcm],
