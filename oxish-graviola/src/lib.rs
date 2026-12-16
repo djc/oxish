@@ -3,10 +3,10 @@ use std::sync::Arc;
 use graviola::{
     aead::AesGcm,
     hashing::{Hash as GHash, HashContext as GHashContext, Sha256 as GSha256},
-    key_agreement::{mlkem768, p256::StaticPrivateKey, x25519},
+    key_agreement::{mlkem768, x25519},
     random,
     signing::{
-        ecdsa::{self, P256},
+        ecdsa::{self, Curve, P256},
         eddsa::{Ed25519SigningKey, Ed25519VerifyingKey as GEd25519VerifyingKey},
     },
 };
@@ -46,21 +46,7 @@ impl CryptoProvider for Provider {
 
                 Ok((Box::new(Ed25519Key::new(key)), pkcs8))
             }
-            PublicKeyAlgorithm::EcdsaSha2Nistp256 => {
-                let private_key =
-                    StaticPrivateKey::new_random().map_err(|_| CryptoError::KeyGenerationFailed)?;
-                let key = ecdsa::SigningKey::<P256> { private_key };
-
-                // A P-256 PKCS#8 v1 document (with the embedded public key) is
-                // comfortably under 256 bytes.
-                let mut buf = [0u8; 256];
-                let pkcs8 = key
-                    .to_pkcs8_der(&mut buf)
-                    .map_err(|_| CryptoError::Unspecified)?
-                    .to_vec();
-
-                Ok((Box::new(EcdsaP256Key::new(key)), pkcs8))
-            }
+            PublicKeyAlgorithm::EcdsaSha2Nistp256 => EcdsaKey::<P256>::generate(),
             _ => Err(CryptoError::UnknownAlgorithm),
         }
     }
@@ -74,7 +60,7 @@ impl CryptoProvider for Provider {
 
         let key = ecdsa::SigningKey::<P256>::from_pkcs8_der(pkcs8)
             .map_err(|_| CryptoError::KeyRejected)?;
-        Ok(Box::new(EcdsaP256Key::new(key)))
+        Ok(Box::new(EcdsaKey::new(key)))
     }
 
     fn verifying_key(
@@ -83,7 +69,7 @@ impl CryptoProvider for Provider {
         algorithm: &PublicKeyAlgorithm<'_>,
     ) -> Result<Arc<dyn VerifyingKey>, CryptoError> {
         match algorithm {
-            PublicKeyAlgorithm::EcdsaSha2Nistp256 => Ok(Arc::new(EcdsaP256VerifyingKey(
+            PublicKeyAlgorithm::EcdsaSha2Nistp256 => Ok(Arc::new(EcdsaVerifyingKey(
                 ecdsa::VerifyingKey::<P256>::from_x962_uncompressed(key)
                     .map_err(|_| CryptoError::KeyRejected)?,
             ))),
@@ -387,25 +373,41 @@ impl SigningKey for Ed25519Key {
     }
 }
 
-struct EcdsaP256Key {
-    key: ecdsa::SigningKey<P256>,
+struct EcdsaKey<C: EcdsaCurve> {
+    key: ecdsa::SigningKey<C>,
     public_key: Vec<u8>,
 }
 
-impl EcdsaP256Key {
-    fn new(key: ecdsa::SigningKey<P256>) -> Self {
-        let public_key = key.private_key.public_key_uncompressed().to_vec();
-        Self { key, public_key }
+impl<C: EcdsaCurve> EcdsaKey<C> {
+    fn generate() -> Result<(Box<dyn SigningKey>, Vec<u8>), CryptoError> {
+        let key =
+            ecdsa::SigningKey::<C>::generate().map_err(|_| CryptoError::KeyGenerationFailed)?;
+
+        // A PKCS#8 v1 document (with the embedded public key) is comfortably
+        // under 256 bytes for the supported curves.
+        let mut buf = [0u8; 256];
+        let pkcs8 = key
+            .to_pkcs8_der(&mut buf)
+            .map_err(|_| CryptoError::Unspecified)?
+            .to_vec();
+
+        Ok((Box::new(Self::new(key)), pkcs8))
+    }
+
+    fn new(key: ecdsa::SigningKey<C>) -> Self {
+        Self {
+            public_key: C::public_key(&key),
+            key,
+        }
     }
 }
 
-impl SigningKey for EcdsaP256Key {
+impl<C: EcdsaCurve> SigningKey for EcdsaKey<C> {
     fn sign(&self, message: &[u8]) -> Vec<u8> {
-        // ECDSA over P-256 with SHA-256 produces a fixed-length `r || s`
-        // signature (32 bytes each); the SSH mpint framing is applied by the
-        // protocol layer.
-        let mut signature = [0u8; 64];
-        match self.key.sign::<GSha256>(&[message], &mut signature) {
+        // ECDSA produces a fixed-length `r || s` signature; the SSH mpint framing
+        // is applied by the protocol layer.
+        let mut signature = [0u8; MAX_ECDSA_SIGNATURE_LEN];
+        match self.key.sign::<C::Hash>(&[message], &mut signature) {
             Ok(signature) => signature.to_vec(),
             Err(_) => Vec::new(),
         }
@@ -416,21 +418,47 @@ impl SigningKey for EcdsaP256Key {
     }
 
     fn algorithm(&self) -> PublicKeyAlgorithm<'static> {
+        C::algorithm()
+    }
+}
+
+struct EcdsaVerifyingKey<C: EcdsaCurve>(ecdsa::VerifyingKey<C>);
+
+impl<C: EcdsaCurve> VerifyingKey for EcdsaVerifyingKey<C> {
+    fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
+        // The SSH ECDSA signature has already been converted to the
+        // fixed-length r||s encoding graviola expects.
+        self.0
+            .verify::<C::Hash>(&[message], signature)
+            .map_err(|_| CryptoError::VerificationFailed)
+    }
+}
+
+/// The per-curve parameters of an SSH ECDSA algorithm
+trait EcdsaCurve: Curve<PrivateKey: Send + Sync, PublicKey: Send + Sync> + Sized + 'static {
+    /// The hash applied to the message before signing (RFC 5656 section 6.2.1)
+    type Hash: GHash;
+
+    /// The uncompressed public point of `key`
+    fn public_key(key: &ecdsa::SigningKey<Self>) -> Vec<u8>;
+
+    fn algorithm() -> PublicKeyAlgorithm<'static>;
+}
+
+impl EcdsaCurve for P256 {
+    type Hash = GSha256;
+
+    fn public_key(key: &ecdsa::SigningKey<Self>) -> Vec<u8> {
+        key.private_key.public_key_uncompressed().to_vec()
+    }
+
+    fn algorithm() -> PublicKeyAlgorithm<'static> {
         PublicKeyAlgorithm::EcdsaSha2Nistp256
     }
 }
 
-struct EcdsaP256VerifyingKey(ecdsa::VerifyingKey<P256>);
-
-impl VerifyingKey for EcdsaP256VerifyingKey {
-    fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
-        // The SSH ecdsa-sha2-nistp256 signature has already been converted to the
-        // fixed-length r||s encoding graviola expects.
-        self.0
-            .verify::<GSha256>(&[message], signature)
-            .map_err(|_| CryptoError::VerificationFailed)
-    }
-}
+/// Length of the fixed-length `r || s` signature on the largest supported curve
+const MAX_ECDSA_SIGNATURE_LEN: usize = 64;
 
 struct Ed25519VerifyingKey(GEd25519VerifyingKey);
 
