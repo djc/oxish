@@ -800,6 +800,10 @@ impl Encode for TaggedPublicKey<'_> {
                 "nistp256".as_bytes().encode(buf);
                 key.encode(buf);
             }
+            PublicKeyAlgorithm::EcdsaSha2Nistp384 => {
+                "nistp384".as_bytes().encode(buf);
+                key.encode(buf);
+            }
             PublicKeyAlgorithm::MlDsa87P384 => SshMlDsa87P384Key::encode_public(key, buf),
             _ => key.encode(buf),
         }
@@ -829,7 +833,7 @@ impl Encode for TaggedSignature<'_> {
             // RFC 5656 section 3.1.2: the ECDSA signature blob is the pair of
             // integers `r` and `s`, each encoded as an mpint. The signing key
             // hands us the fixed-length `r || s` form, which we split in half.
-            PublicKeyAlgorithm::EcdsaSha2Nistp256 => {
+            PublicKeyAlgorithm::EcdsaSha2Nistp256 | PublicKeyAlgorithm::EcdsaSha2Nistp384 => {
                 let blob_start = buf.len();
                 buf.extend([0; 4]);
                 let (r, s) = signature.split_at(signature.len() / 2);
@@ -1305,6 +1309,61 @@ mod tests {
         let (q, next) = decode_string(next);
         assert_eq!(q, point.as_slice());
         assert!(next.is_empty());
+    }
+
+    #[test]
+    fn ecdsa_p384_framing() {
+        // A stand-in uncompressed point: the marker byte plus 96 coordinate bytes.
+        let mut point = vec![0x04];
+        point.extend([0x42; 96]);
+
+        let tagged = TaggedPublicKey {
+            algorithm: PublicKeyAlgorithm::EcdsaSha2Nistp384,
+            key: Cow::Borrowed(&point),
+        };
+
+        let mut buf = Vec::new();
+        tagged.encode(&mut buf);
+
+        // RFC 5656 section 3.1: `ecdsa-sha2-nistp384 || nistp384 || Q`.
+        let (inner, next) = decode_string(&buf);
+        assert!(next.is_empty());
+
+        let (name, next) = decode_string(inner);
+        assert_eq!(name, b"ecdsa-sha2-nistp384");
+
+        let (curve, next) = decode_string(next);
+        assert_eq!(curve, b"nistp384");
+
+        let (q, next) = decode_string(next);
+        assert_eq!(q, point.as_slice());
+        assert!(next.is_empty());
+
+        // The fixed-length `r || s` signature is split into two 48-byte mpints.
+        let mut signature = [0x11u8; 96];
+        signature[48] = 0x80;
+
+        let tagged = TaggedSignature {
+            algorithm: PublicKeyAlgorithm::EcdsaSha2Nistp384,
+            signature: signature.to_vec(),
+        };
+
+        let mut buf = Vec::new();
+        tagged.encode(&mut buf);
+
+        let (inner, _) = decode_string(&buf);
+        let (name, next) = decode_string(inner);
+        assert_eq!(name, b"ecdsa-sha2-nistp384");
+
+        let (blob, _) = decode_string(next);
+        let (r, next) = decode_string(blob);
+        let (s, next) = decode_string(next);
+        assert!(next.is_empty());
+        assert_eq!(r, [0x11; 48]);
+
+        let mut expected_s = vec![0x00, 0x80];
+        expected_s.extend([0x11; 47]);
+        assert_eq!(s, expected_s);
     }
 
     #[test]

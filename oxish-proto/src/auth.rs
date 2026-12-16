@@ -61,7 +61,7 @@ impl AuthorizedKey {
         }
 
         let key = match algorithm {
-            PublicKeyAlgorithm::EcdsaSha2Nistp256 => {
+            PublicKeyAlgorithm::EcdsaSha2Nistp256 | PublicKeyAlgorithm::EcdsaSha2Nistp384 => {
                 let Ok(Decoded { next, .. }) = <&[u8]>::decode(next) else {
                     debug!("invalid public key data");
                     return None;
@@ -470,6 +470,11 @@ impl Signature<'_> {
         Ok(EncodedSignature(match &self.algorithm {
             PublicKeyAlgorithm::EcdsaSha2Nistp256 => {
                 let mut fixed = [0u8; 64];
+                ecdsa_to_fixed(self.signature_blob, &mut fixed)?;
+                fixed.to_vec()
+            }
+            PublicKeyAlgorithm::EcdsaSha2Nistp384 => {
+                let mut fixed = [0u8; 96];
                 ecdsa_to_fixed(self.signature_blob, &mut fixed)?;
                 fixed.to_vec()
             }
