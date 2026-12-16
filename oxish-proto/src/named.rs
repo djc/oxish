@@ -264,6 +264,10 @@ pub enum PublicKeyAlgorithm<'a> {
     ///
     /// As defined in <https://www.rfc-editor.org/rfc/rfc5656>.
     EcdsaSha2Nistp256,
+    /// `ecdsa-sha2-nistp384`
+    ///
+    /// As defined in <https://www.rfc-editor.org/rfc/rfc5656>.
+    EcdsaSha2Nistp384,
     /// `ssh-ed25519`
     ///
     /// As defined in <https://www.rfc-editor.org/rfc/rfc8709>.
@@ -287,6 +291,7 @@ impl PublicKeyAlgorithm<'_> {
     pub fn to_owned(&self) -> PublicKeyAlgorithm<'static> {
         match self {
             Self::EcdsaSha2Nistp256 => PublicKeyAlgorithm::EcdsaSha2Nistp256,
+            Self::EcdsaSha2Nistp384 => PublicKeyAlgorithm::EcdsaSha2Nistp384,
             Self::Ed25519 => PublicKeyAlgorithm::Ed25519,
             Self::MlDsa44Ed25519 => PublicKeyAlgorithm::MlDsa44Ed25519,
             Self::MlDsa87P384 => PublicKeyAlgorithm::MlDsa87P384,
@@ -299,6 +304,7 @@ impl<'a> Named<'a> for PublicKeyAlgorithm<'a> {
     fn typed(name: &'a str) -> Self {
         match name {
             "ecdsa-sha2-nistp256" => Self::EcdsaSha2Nistp256,
+            "ecdsa-sha2-nistp384" => Self::EcdsaSha2Nistp384,
             "ssh-ed25519" => Self::Ed25519,
             "ssh-mldsa44-ed25519" => Self::MlDsa44Ed25519,
             "ssh-mldsa87-p384" => Self::MlDsa87P384,
@@ -309,6 +315,7 @@ impl<'a> Named<'a> for PublicKeyAlgorithm<'a> {
     fn name(&self) -> &str {
         match self {
             Self::EcdsaSha2Nistp256 => "ecdsa-sha2-nistp256",
+            Self::EcdsaSha2Nistp384 => "ecdsa-sha2-nistp384",
             Self::Ed25519 => "ssh-ed25519",
             Self::MlDsa44Ed25519 => "ssh-mldsa44-ed25519",
             Self::MlDsa87P384 => "ssh-mldsa87-p384",

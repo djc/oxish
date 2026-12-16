@@ -187,8 +187,8 @@ impl OpenSshKeyV1 {
             key.algorithm().name().as_bytes().encode(&mut public); // key type
             match key {
                 SshPrivateKey::Ed25519(key) => key.public.encode(&mut public),
-                SshPrivateKey::EcdsaSha2Nistp256(key) => {
-                    b"nistp256".encode(&mut public); // curve identifier
+                SshPrivateKey::EcdsaSha2Nistp256(key) | SshPrivateKey::EcdsaSha2Nistp384(key) => {
+                    key.curve.name().encode(&mut public); // curve identifier
                     key.public.encode(&mut public);
                 }
                 SshPrivateKey::MlDsa44Ed25519(key) => key.public.encode(&mut public),
@@ -360,6 +360,8 @@ pub enum SshPrivateKey {
     Ed25519(SshEd25519Key),
     /// An `ecdsa-sha2-nistp256` key
     EcdsaSha2Nistp256(SshEcdsaKey),
+    /// An `ecdsa-sha2-nistp384` key
+    EcdsaSha2Nistp384(SshEcdsaKey),
     /// An `ssh-mldsa44-ed25519` key
     MlDsa44Ed25519(SshMlDsa44Ed25519Key),
     /// An `ssh-mldsa87-p384` key
@@ -374,8 +376,9 @@ impl SshPrivateKey {
                 pkcs8,
                 key.public_key(),
             )?)),
-            PublicKeyAlgorithm::EcdsaSha2Nistp256 => {
-                Ok(Self::EcdsaSha2Nistp256(SshEcdsaKey::from_pkcs8(pkcs8)?))
+            algorithm @ (PublicKeyAlgorithm::EcdsaSha2Nistp256
+            | PublicKeyAlgorithm::EcdsaSha2Nistp384) => {
+                Self::ecdsa(SshEcdsaKey::from_pkcs8(pkcs8)?, &algorithm)
             }
             PublicKeyAlgorithm::MlDsa44Ed25519 => Ok(Self::MlDsa44Ed25519(
                 SshMlDsa44Ed25519Key::from_pkcs8(pkcs8, key.public_key())?,
@@ -389,10 +392,24 @@ impl SshPrivateKey {
         }
     }
 
+    /// Wrap an ECDSA key in the variant for its curve, which must match `algorithm`
+    fn ecdsa(key: SshEcdsaKey, algorithm: &PublicKeyAlgorithm<'_>) -> Result<Self, ProtoError> {
+        if key.curve.algorithm() != *algorithm {
+            return Err(ProtoError::InvalidHostKey(
+                "ecdsa curve does not match key type",
+            ));
+        }
+
+        Ok(match key.curve {
+            EcdsaCurve::Nistp256 => Self::EcdsaSha2Nistp256(key),
+            EcdsaCurve::Nistp384 => Self::EcdsaSha2Nistp384(key),
+        })
+    }
+
     fn to_pkcs8(&self) -> Zeroizing<Vec<u8>> {
         match self {
             Self::Ed25519(key) => key.to_pkcs8(),
-            Self::EcdsaSha2Nistp256(key) => key.to_pkcs8(),
+            Self::EcdsaSha2Nistp256(key) | Self::EcdsaSha2Nistp384(key) => key.to_pkcs8(),
             Self::MlDsa44Ed25519(key) => key.to_pkcs8(),
             Self::MlDsa87P384(key) => key.to_pkcs8(),
         }
@@ -402,6 +419,7 @@ impl SshPrivateKey {
         match self {
             Self::Ed25519(_) => PublicKeyAlgorithm::Ed25519,
             Self::EcdsaSha2Nistp256(_) => PublicKeyAlgorithm::EcdsaSha2Nistp256,
+            Self::EcdsaSha2Nistp384(_) => PublicKeyAlgorithm::EcdsaSha2Nistp384,
             Self::MlDsa44Ed25519(_) => PublicKeyAlgorithm::MlDsa44Ed25519,
             Self::MlDsa87P384(_) => PublicKeyAlgorithm::MlDsa87P384,
         }
@@ -413,7 +431,7 @@ impl Encode for SshPrivateKey {
         self.algorithm().name().as_bytes().encode(buf);
         match self {
             Self::Ed25519(key) => key.encode(buf),
-            Self::EcdsaSha2Nistp256(key) => key.encode(buf),
+            Self::EcdsaSha2Nistp256(key) | Self::EcdsaSha2Nistp384(key) => key.encode(buf),
             Self::MlDsa44Ed25519(key) => key.encode(buf),
             Self::MlDsa87P384(key) => key.encode(buf),
         }
@@ -438,10 +456,11 @@ impl<'a> Decode<'a> for SshPrivateKey {
                     next,
                 })
             }
-            PublicKeyAlgorithm::EcdsaSha2Nistp256 => {
+            algorithm @ (PublicKeyAlgorithm::EcdsaSha2Nistp256
+            | PublicKeyAlgorithm::EcdsaSha2Nistp384) => {
                 let Decoded { value, next } = SshEcdsaKey::decode(next)?;
                 Ok(Decoded {
-                    value: Self::EcdsaSha2Nistp256(value),
+                    value: Self::ecdsa(value, &algorithm)?,
                     next,
                 })
             }
@@ -466,78 +485,77 @@ impl<'a> Decode<'a> for SshPrivateKey {
     }
 }
 
-/// An ECDSA private key on the NIST P-256 curve
+/// An ECDSA private key on the NIST P-256 or P-384 curve
 pub struct SshEcdsaKey {
-    /// Big-endian, left-padded to 32 bytes
-    scalar: Zeroizing<[u8; 32]>,
-    public: [u8; 65],
+    curve: EcdsaCurve,
+    /// Big-endian, left-padded to the curve's scalar length
+    scalar: Zeroizing<Vec<u8>>,
+    /// The uncompressed public point
+    public: Vec<u8>,
 }
 
 impl SshEcdsaKey {
     /// Copy the scalar and public point from a PKCS#8 v1 document
     ///
-    /// `SEQUENCE { INTEGER 0, SEQUENCE { OID 1.2.840.10045.2.1, OID 1.2.840.10045.3.1.7 },
-    /// OCTET STRING { SEQUENCE { INTEGER 1, OCTET STRING (32), [1] { BIT STRING (65) } } } }`
+    /// `SEQUENCE { INTEGER 0, SEQUENCE { OID 1.2.840.10045.2.1, OID <curve> },
+    /// OCTET STRING { SEQUENCE { INTEGER 1, OCTET STRING (scalar), [1] { BIT STRING (point) } } }
+    /// }`
     pub fn from_pkcs8(pkcs8: &[u8]) -> Result<Self, ProtoError> {
-        if pkcs8.len() != 138
-            || !pkcs8.starts_with(Self::PKCS8_PREFIX)
-            || pkcs8[68..73] != *Self::PKCS8_MIDDLE
-        {
-            return Err(ProtoError::InvalidHostKey("unexpected p256 pkcs8 layout"));
+        for curve in [EcdsaCurve::Nistp256, EcdsaCurve::Nistp384] {
+            let Some(rest) = pkcs8.strip_prefix(curve.pkcs8_prefix()) else {
+                continue;
+            };
+
+            // Layout after the prefix:
+            //
+            //   0        scalar_len      + middle.len()      + point_len
+            //   +--------+---------------+--------------------+
+            //   | scalar | PKCS8 middle  |    public point    |
+            //   +--------+---------------+--------------------+
+            let (scalar_len, middle) = (curve.scalar_len(), curve.pkcs8_middle());
+            if rest.len() != scalar_len + middle.len() + curve.point_len()
+                || rest[scalar_len..scalar_len + middle.len()] != *middle
+            {
+                break;
+            }
+
+            return Ok(Self {
+                curve,
+                scalar: Zeroizing::new(rest[..scalar_len].to_vec()),
+                public: rest[scalar_len + middle.len()..].to_vec(),
+            });
         }
 
-        let mut key = Self {
-            scalar: Zeroizing::new([0; 32]),
-            public: [0; 65],
-        };
-        key.scalar.copy_from_slice(&pkcs8[36..68]);
-        key.public.copy_from_slice(&pkcs8[73..]);
-        Ok(key)
+        Err(ProtoError::InvalidHostKey("unexpected ecdsa pkcs8 layout"))
     }
 
     fn to_pkcs8(&self) -> Zeroizing<Vec<u8>> {
+        let (prefix, middle) = (self.curve.pkcs8_prefix(), self.curve.pkcs8_middle());
         let mut pkcs8 = Zeroizing::new(Vec::with_capacity(
-            Self::PKCS8_PREFIX.len() + 32 + Self::PKCS8_MIDDLE.len() + 65,
+            prefix.len() + self.scalar.len() + middle.len() + self.public.len(),
         ));
-        pkcs8.extend_from_slice(Self::PKCS8_PREFIX);
-        pkcs8.extend_from_slice(&*self.scalar);
-        pkcs8.extend_from_slice(Self::PKCS8_MIDDLE);
+        pkcs8.extend_from_slice(prefix);
+        pkcs8.extend_from_slice(&self.scalar);
+        pkcs8.extend_from_slice(middle);
         pkcs8.extend_from_slice(&self.public);
         pkcs8
     }
-
-    /// PKCS#8 v1 prefix for an ECDSA P-256 private key (RFC 5915), up to the 32-byte scalar
-    ///
-    /// `SEQUENCE { INTEGER 0, SEQUENCE { OID 1.2.840.10045.2.1, OID 1.2.840.10045.3.1.7 },
-    /// OCTET STRING { SEQUENCE { INTEGER 1, OCTET STRING ... } } }`
-    const PKCS8_PREFIX: &'static [u8] = &[
-        0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
-        0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30,
-        0x6b, 0x02, 0x01, 0x01, 0x04, 0x20,
-    ];
-
-    /// Continuation of [`Self::PKCS8_PREFIX`] between the scalar and the 65-byte public point
-    ///
-    /// `[1] { BIT STRING }`
-    const PKCS8_MIDDLE: &'static [u8] = &[0xa1, 0x44, 0x03, 0x42, 0x00];
 }
 
 impl Encode for SshEcdsaKey {
     fn encode(&self, buf: &mut Vec<u8>) {
-        b"nistp256".encode(buf);
+        self.curve.name().encode(buf);
         self.public.encode(buf);
-        encode_mpint(&*self.scalar, buf);
+        encode_mpint(&self.scalar, buf);
     }
 }
 
 impl<'a> Decode<'a> for SshEcdsaKey {
     fn decode(input: &'a [u8]) -> Result<Decoded<'a, Self>, ProtoError> {
         let Decoded { value: curve, next } = <&[u8]>::decode(input)?;
-        if curve != b"nistp256" {
-            return Err(ProtoError::InvalidHostKey(
-                "unexpected curve for ecdsa-sha2-nistp256",
-            ));
-        }
+        let Some(curve) = EcdsaCurve::from_name(curve) else {
+            return Err(ProtoError::InvalidHostKey("unsupported ecdsa curve"));
+        };
 
         let Decoded {
             value: public,
@@ -553,24 +571,102 @@ impl<'a> Decode<'a> for SshEcdsaKey {
             scalar = rest;
         }
 
-        if public.len() != 65 || scalar.is_empty() || scalar.len() > 32 {
+        let scalar_len = curve.scalar_len();
+        if public.len() != curve.point_len() || scalar.is_empty() || scalar.len() > scalar_len {
             return Err(ProtoError::InvalidHostKey("invalid ecdsa key data"));
         }
 
-        let mut key = Self {
-            scalar: Zeroizing::new([0; 32]),
-            public: [0; 65],
-        };
-
         // Left-pad the big-endian scalar with zeros:
         //
-        //   0                32 - scalar.len()    32
+        //   0                len - scalar.len()   len
         //   +----------------+--------------------+
         //   |   00 ... 00    |       scalar       |
         //   +----------------+--------------------+
-        key.scalar[32 - scalar.len()..].copy_from_slice(scalar);
-        key.public.copy_from_slice(public);
+        let mut padded = Zeroizing::new(vec![0; scalar_len]);
+        padded[scalar_len - scalar.len()..].copy_from_slice(scalar);
+
+        let key = Self {
+            curve,
+            scalar: padded,
+            public: public.to_vec(),
+        };
         Ok(Decoded { value: key, next })
+    }
+}
+
+/// A NIST curve supported for ECDSA keys
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EcdsaCurve {
+    Nistp256,
+    Nistp384,
+}
+
+impl EcdsaCurve {
+    fn from_name(name: &[u8]) -> Option<Self> {
+        match name {
+            b"nistp256" => Some(Self::Nistp256),
+            b"nistp384" => Some(Self::Nistp384),
+            _ => None,
+        }
+    }
+
+    /// The curve identifier (RFC 5656 section 6.1)
+    fn name(self) -> &'static [u8] {
+        match self {
+            Self::Nistp256 => b"nistp256",
+            Self::Nistp384 => b"nistp384",
+        }
+    }
+
+    fn algorithm(self) -> PublicKeyAlgorithm<'static> {
+        match self {
+            Self::Nistp256 => PublicKeyAlgorithm::EcdsaSha2Nistp256,
+            Self::Nistp384 => PublicKeyAlgorithm::EcdsaSha2Nistp384,
+        }
+    }
+
+    /// Length of the big-endian scalar
+    fn scalar_len(self) -> usize {
+        match self {
+            Self::Nistp256 => 32,
+            Self::Nistp384 => 48,
+        }
+    }
+
+    /// Length of the uncompressed public point: the marker byte and both coordinates
+    fn point_len(self) -> usize {
+        1 + 2 * self.scalar_len()
+    }
+
+    /// PKCS#8 v1 prefix for an ECDSA private key (RFC 5915), up to the scalar
+    ///
+    /// `SEQUENCE { INTEGER 0, SEQUENCE { OID 1.2.840.10045.2.1, OID <curve> },
+    /// OCTET STRING { SEQUENCE { INTEGER 1, OCTET STRING ... } } }`
+    fn pkcs8_prefix(self) -> &'static [u8] {
+        match self {
+            // Curve OID 1.2.840.10045.3.1.7
+            Self::Nistp256 => &[
+                0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce,
+                0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04,
+                0x6d, 0x30, 0x6b, 0x02, 0x01, 0x01, 0x04, 0x20,
+            ],
+            // Curve OID 1.3.132.0.34
+            Self::Nistp384 => &[
+                0x30, 0x81, 0xb6, 0x02, 0x01, 0x00, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce,
+                0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, 0x04, 0x81, 0x9e, 0x30,
+                0x81, 0x9b, 0x02, 0x01, 0x01, 0x04, 0x30,
+            ],
+        }
+    }
+
+    /// Continuation of [`Self::pkcs8_prefix()`] between the scalar and the public point
+    ///
+    /// `[1] { BIT STRING }`
+    fn pkcs8_middle(self) -> &'static [u8] {
+        match self {
+            Self::Nistp256 => &[0xa1, 0x44, 0x03, 0x42, 0x00],
+            Self::Nistp384 => &[0xa1, 0x64, 0x03, 0x62, 0x00],
+        }
     }
 }
 
@@ -973,6 +1069,30 @@ mod tests {
     }
 
     #[test]
+    fn openssh_ecdsa_p384_key() {
+        let keys = OpenSshKeyV1::from_str(ECDSA_P384_KEY).unwrap();
+        let expected = data_encoding::HEXLOWER
+            .decode(b"3081b6020100301006072a8648ce3d020106052b8104002204819e30819b0201010430b963490b1cc1a9059fa16a2bb9614a90d8024540081ab046b54baeebae691d51491c18f5ff5d7c5abc1e5701c301c5b1a164036200046d98036f97e86c5d2d8df3b0656c97fa0f8f2631073d92562f332706a5a8a730f207563338da31c1525fa143fca91be7c19aee414b93dd2ebd1e503c1369aa83fba3377d088939c1234c685c576752901cf109fb0ac09dede96c5a214d762246")
+            .unwrap();
+        assert_eq!(*keys.keys[0].to_pkcs8(), expected);
+    }
+
+    #[test]
+    fn ecdsa_curve_mismatch() {
+        // A P-256 key labeled with the P-384 key type
+        let SshPrivateKey::EcdsaSha2Nistp256(key) =
+            OpenSshKeyV1::from_str(ECDSA_KEY).unwrap().keys.remove(0)
+        else {
+            panic!("expected a P-256 key");
+        };
+
+        let mut buf = Vec::new();
+        b"ecdsa-sha2-nistp384".encode(&mut buf);
+        key.encode(&mut buf);
+        assert!(SshPrivateKey::decode(&buf).is_err());
+    }
+
+    #[test]
     fn openssh_mldsa44_ed25519_key() {
         let keys = OpenSshKeyV1::from_str(ML_DSA_44_ED25519_KEY).unwrap();
         let expected = data_encoding::HEXLOWER
@@ -995,6 +1115,7 @@ mod tests {
         for pem in [
             ED25519_KEY,
             ECDSA_KEY,
+            ECDSA_P384_KEY,
             ML_DSA_44_ED25519_KEY,
             ML_DSA_87_P384_KEY,
         ] {
@@ -1029,6 +1150,9 @@ mod tests {
                 SshPrivateKey::EcdsaSha2Nistp256(_) => {
                     SshPrivateKey::EcdsaSha2Nistp256(SshEcdsaKey::from_pkcs8(&pkcs8).unwrap())
                 }
+                SshPrivateKey::EcdsaSha2Nistp384(_) => {
+                    SshPrivateKey::EcdsaSha2Nistp384(SshEcdsaKey::from_pkcs8(&pkcs8).unwrap())
+                }
                 SshPrivateKey::MlDsa44Ed25519(key) => SshPrivateKey::MlDsa44Ed25519(
                     SshMlDsa44Ed25519Key::from_pkcs8(&pkcs8, &*key.public).unwrap(),
                 ),
@@ -1058,6 +1182,18 @@ bvDoWMrQa0TkDVS+CovxAHGS7wSAJnLcn4jwo7gTqVRbnZ3nl0kur0arAAAAmOhdh/voXY
 f7AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHDIWgnAKWC8DaJX
 1EN2EcPwvEq7EMtu8OhYytBrROQNVL4Ki/EAcZLvBIAmctyfiPCjuBOpVFudneeXSS6vRq
 sAAAAgGKO2KjfpVgSPRJhJ1BgluEkabR0AkVibzwFG7b9RdGQAAAAA
+-----END OPENSSH PRIVATE KEY-----
+";
+
+    const ECDSA_P384_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAiAAAABNlY2RzYS
+1zaGEyLW5pc3RwMzg0AAAACG5pc3RwMzg0AAAAYQRtmANvl+hsXS2N87BlbJf6D48mMQc9
+klYvMycGpainMPIHVjM42jHBUl+hQ/ypG+fBmu5BS5PdLr0eUDwTaaqD+6M3fQiJOcEjTG
+hcV2dSkBzxCfsKwJ3t6WxaIU12IkYAAADQglkibYJZIm0AAAATZWNkc2Etc2hhMi1uaXN0
+cDM4NAAAAAhuaXN0cDM4NAAAAGEEbZgDb5fobF0tjfOwZWyX+g+PJjEHPZJWLzMnBqWopz
+DyB1YzONoxwVJfoUP8qRvnwZruQUuT3S69HlA8E2mqg/ujN30IiTnBI0xoXFdnUpAc8Qn7
+CsCd7elsWiFNdiJGAAAAMQC5Y0kLHMGpBZ+haiu5YUqQ2AJFQAgasEa1S67rrmkdUUkcGP
+X/XXxavB5XAcMBxbEAAAAAAQIDBAUGBw==
 -----END OPENSSH PRIVATE KEY-----
 ";
 
