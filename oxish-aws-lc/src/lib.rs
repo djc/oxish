@@ -56,7 +56,10 @@ impl CryptoProvider for Provider {
             }
             #[cfg(all(feature = "unstable", not(feature = "fips")))]
             PublicKeyAlgorithm::MlDsa44Ed25519 => {
-                let (key, pkcs8) = unstable::MlDsa44Ed25519SigningKey::generate(&SystemRandom)?;
+                let (key, pkcs8) = unstable::CompositeSigningKey::generate(
+                    unstable::Composite::MlDsa44Ed25519,
+                    &SystemRandom,
+                )?;
                 Ok((Box::new(key), pkcs8))
             }
             _ => Err(CryptoError::UnknownAlgorithm),
@@ -67,9 +70,9 @@ impl CryptoProvider for Provider {
         // The PKCS#8 algorithm identifier distinguishes the key type; each loader
         // validates it, so try Ed25519 first and fall back to ECDSA P-256.
         #[cfg(all(feature = "unstable", not(feature = "fips")))]
-        if pkcs8.starts_with(proto::SshMlDsa44Ed25519Key::PKCS8_PREFIX) {
-            return Ok(Box::new(unstable::MlDsa44Ed25519SigningKey::from_pkcs8(
-                pkcs8,
+        if let Some((composite, private)) = unstable::Composite::from_pkcs8(pkcs8) {
+            return Ok(Box::new(unstable::CompositeSigningKey::new(
+                composite, private,
             )?));
         }
 
@@ -95,9 +98,9 @@ impl CryptoProvider for Provider {
                 key: UnparsedPublicKey::new(&signature::ED25519, key.to_owned()),
             })),
             #[cfg(all(feature = "unstable", not(feature = "fips")))]
-            PublicKeyAlgorithm::MlDsa44Ed25519 => {
-                Ok(Arc::new(unstable::MlDsa44Ed25519VerifyingKey::new(key)?))
-            }
+            PublicKeyAlgorithm::MlDsa44Ed25519 => Ok(Arc::new(
+                unstable::CompositeVerifyingKey::new(unstable::Composite::MlDsa44Ed25519, key)?,
+            )),
             _ => Err(CryptoError::UnknownAlgorithm),
         }
     }
@@ -398,68 +401,90 @@ impl ActiveKeyExchange for X25519KeyExchange {
 #[cfg(all(feature = "unstable", not(feature = "fips")))]
 mod unstable {
     use aws_lc_rs::signature::{
-        ML_DSA_44, ML_DSA_44_SIGNING, ParsedPublicKey, PqdsaKeyPair, PqdsaVerifier,
+        ML_DSA_44, ML_DSA_44_SIGNING, ParsedPublicKey, PqdsaKeyPair, PqdsaSigningAlgorithm,
+        PqdsaVerificationAlgorithm, PqdsaVerifier, VerificationAlgorithm,
     };
     use proto::SshMlDsa44Ed25519Key;
 
     use super::*;
 
-    pub(super) struct MlDsa44Ed25519SigningKey {
+    pub(super) struct CompositeSigningKey {
+        composite: Composite,
         mldsa: PqdsaKeyPair,
-        ed25519: Ed25519KeyPair,
+        classic: ClassicKeyPair,
         public_key: Vec<u8>,
     }
 
-    impl MlDsa44Ed25519SigningKey {
-        pub(super) fn generate(random: &dyn SecureRandom) -> Result<(Self, Vec<u8>), CryptoError> {
-            let mut pkcs8 = SshMlDsa44Ed25519Key::PKCS8_PREFIX.to_vec();
-            pkcs8.resize(pkcs8.len() + SshMlDsa44Ed25519Key::SEEDS_LEN, 0);
-            random.fill(&mut pkcs8[SshMlDsa44Ed25519Key::PKCS8_PREFIX.len()..])?;
+    impl CompositeSigningKey {
+        pub(super) fn generate(
+            composite: Composite,
+            random: &dyn SecureRandom,
+        ) -> Result<(Self, Vec<u8>), CryptoError> {
+            let mut pkcs8 = composite.pkcs8_prefix().to_vec();
+            let start = pkcs8.len();
+            match composite {
+                Composite::MlDsa44Ed25519 => {
+                    pkcs8.resize(start + SshMlDsa44Ed25519Key::SEEDS_LEN, 0);
+                    random.fill(&mut pkcs8[start..])?;
+                }
+            }
 
-            let key = Self::from_pkcs8(&pkcs8).map_err(|_| CryptoError::KeyGenerationFailed)?;
+            let key = Self::new(composite, &pkcs8[start..])
+                .map_err(|_| CryptoError::KeyGenerationFailed)?;
             Ok((key, pkcs8))
         }
 
-        pub(crate) fn from_pkcs8(pkcs8: &[u8]) -> Result<Self, CryptoError> {
-            let Some(seeds) = pkcs8.strip_prefix(SshMlDsa44Ed25519Key::PKCS8_PREFIX) else {
-                return Err(CryptoError::KeyRejected);
-            };
-
-            if seeds.len() != SshMlDsa44Ed25519Key::SEEDS_LEN {
+        /// Load a key from the composite private key (RFC 10073 section 4.2)
+        ///
+        /// That is, the ML-DSA seed followed by the classic private key.
+        pub(super) fn new(composite: Composite, private: &[u8]) -> Result<Self, CryptoError> {
+            if private.len() != composite.private_len() {
                 return Err(CryptoError::KeyRejected);
             }
 
-            let (mldsa, ed25519) = seeds.split_at(seeds.len() / 2);
-            let mldsa = PqdsaKeyPair::from_seed(&ML_DSA_44_SIGNING, mldsa)
+            let (mldsa, classic) = private.split_at(MLDSA_SEED_LEN);
+            let mldsa = PqdsaKeyPair::from_seed(composite.mldsa_signing(), mldsa)
                 .map_err(|_| CryptoError::KeyRejected)?;
-            let ed25519 = Ed25519KeyPair::from_seed_unchecked(ed25519)
-                .map_err(|_| CryptoError::KeyRejected)?;
+            let classic = match composite {
+                Composite::MlDsa44Ed25519 => ClassicKeyPair::Ed25519(
+                    Ed25519KeyPair::from_seed_unchecked(classic)
+                        .map_err(|_| CryptoError::KeyRejected)?,
+                ),
+            };
 
-            let mut public_key = Vec::with_capacity(SshMlDsa44Ed25519Key::PUBLIC_LEN);
+            let mut public_key = Vec::with_capacity(composite.public_len());
             public_key.extend_from_slice(mldsa.public_key().as_ref());
-            public_key.extend_from_slice(ed25519.public_key().as_ref());
+            public_key.extend_from_slice(match &classic {
+                ClassicKeyPair::Ed25519(key) => key.public_key().as_ref(),
+            });
 
             Ok(Self {
+                composite,
                 mldsa,
-                ed25519,
+                classic,
                 public_key,
             })
         }
     }
 
-    impl SigningKey for MlDsa44Ed25519SigningKey {
+    impl SigningKey for CompositeSigningKey {
         fn sign(&self, message: &[u8]) -> Vec<u8> {
-            let message = message_representative(message);
-            let mut signature = vec![0; ML_DSA_44_SIGNING.signature_len()];
+            let message = self.composite.message_representative(message);
+            let mut signature = vec![0; self.composite.mldsa_signing().signature_len()];
             if self
                 .mldsa
-                .sign_with_context(&message, LABEL, &mut signature)
+                .sign_with_context(&message, self.composite.label(), &mut signature)
                 .is_err()
             {
                 return Vec::new();
             }
 
-            signature.extend_from_slice(self.ed25519.sign(&message).as_ref());
+            match &self.classic {
+                ClassicKeyPair::Ed25519(key) => {
+                    signature.extend_from_slice(key.sign(&message).as_ref())
+                }
+            }
+
             signature
         }
 
@@ -468,70 +493,138 @@ mod unstable {
         }
 
         fn algorithm(&self) -> PublicKeyAlgorithm<'static> {
-            PublicKeyAlgorithm::MlDsa44Ed25519
+            self.composite.algorithm()
         }
     }
 
-    #[cfg(feature = "unstable")]
-    pub(crate) struct MlDsa44Ed25519VerifyingKey {
-        mldsa: PqdsaVerifier,
-        ed25519: UnparsedPublicKey<Vec<u8>>,
+    enum ClassicKeyPair {
+        Ed25519(Ed25519KeyPair),
     }
 
-    #[cfg(feature = "unstable")]
-    impl MlDsa44Ed25519VerifyingKey {
-        pub(crate) fn new(key: &[u8]) -> Result<Self, CryptoError> {
-            if key.len() != SshMlDsa44Ed25519Key::PUBLIC_LEN {
+    pub(super) struct CompositeVerifyingKey {
+        composite: Composite,
+        mldsa: PqdsaVerifier,
+        classic: UnparsedPublicKey<Vec<u8>>,
+    }
+
+    impl CompositeVerifyingKey {
+        pub(super) fn new(composite: Composite, key: &[u8]) -> Result<Self, CryptoError> {
+            if key.len() != composite.public_len() {
                 return Err(CryptoError::KeyRejected);
             }
 
-            let (mldsa, ed25519) = key.split_at(ML_DSA_44_SIGNING.public_key_len());
-            let mldsa =
-                ParsedPublicKey::new(&ML_DSA_44, mldsa).map_err(|_| CryptoError::KeyRejected)?;
+            let (mldsa, classic) = key.split_at(composite.mldsa_signing().public_key_len());
+            let mldsa = ParsedPublicKey::new(composite.mldsa_verification(), mldsa)
+                .map_err(|_| CryptoError::KeyRejected)?;
             let mldsa = PqdsaVerifier::new(&mldsa).map_err(|_| CryptoError::KeyRejected)?;
 
             Ok(Self {
+                composite,
                 mldsa,
-                ed25519: UnparsedPublicKey::new(&signature::ED25519, ed25519.to_vec()),
+                classic: UnparsedPublicKey::new(composite.classic_verification(), classic.to_vec()),
             })
         }
     }
 
-    #[cfg(feature = "unstable")]
-    impl VerifyingKey for MlDsa44Ed25519VerifyingKey {
+    impl VerifyingKey for CompositeVerifyingKey {
         fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
-            let Some((mldsa, ed25519)) =
-                signature.split_at_checked(ML_DSA_44_SIGNING.signature_len())
+            let Some((mldsa, classic)) =
+                signature.split_at_checked(self.composite.mldsa_signing().signature_len())
             else {
                 return Err(CryptoError::VerificationFailed);
             };
 
-            let message = message_representative(message);
+            let message = self.composite.message_representative(message);
             self.mldsa
-                .verify_with_context(&message, LABEL, mldsa)
+                .verify_with_context(&message, self.composite.label(), mldsa)
                 .map_err(|_| CryptoError::VerificationFailed)?;
-            self.ed25519
-                .verify(&message, ed25519)
+            self.classic
+                .verify(&message, classic)
                 .map_err(|_| CryptoError::VerificationFailed)
         }
     }
 
-    /// Compute the message representative `M'` (RFC 10073 section 4.2)
-    ///
-    /// `M' = Prefix || Label || len(ctx) || ctx || SHA512(M)`, with an empty `ctx`.
-    fn message_representative(message: &[u8]) -> Vec<u8> {
-        let hash = digest::digest(&digest::SHA512, message);
-        let mut representative =
-            Vec::with_capacity(PREFIX.len() + LABEL.len() + 1 + hash.as_ref().len());
-        representative.extend_from_slice(PREFIX);
-        representative.extend_from_slice(LABEL);
-        representative.push(0);
-        representative.extend_from_slice(hash.as_ref());
-        representative
+    /// A composite ML-DSA signature algorithm (RFC 10073)
+    #[derive(Clone, Copy)]
+    pub(super) enum Composite {
+        MlDsa44Ed25519,
     }
 
+    impl Composite {
+        /// Identify the algorithm from a PKCS#8 document and return its composite private key
+        pub(super) fn from_pkcs8(pkcs8: &[u8]) -> Option<(Self, &[u8])> {
+            [Self::MlDsa44Ed25519].into_iter().find_map(|composite| {
+                let private = pkcs8.strip_prefix(composite.pkcs8_prefix())?;
+                Some((composite, private))
+            })
+        }
+
+        /// Compute the message representative `M'` (RFC 10073 section 4.2)
+        ///
+        /// `M' = Prefix || Label || len(ctx) || ctx || SHA512(M)`, with an empty `ctx`.
+        fn message_representative(self, message: &[u8]) -> Vec<u8> {
+            let hash = digest::digest(&digest::SHA512, message);
+            let label = self.label();
+            let mut representative =
+                Vec::with_capacity(PREFIX.len() + label.len() + 1 + hash.as_ref().len());
+            representative.extend_from_slice(PREFIX);
+            representative.extend_from_slice(label);
+            representative.push(0);
+            representative.extend_from_slice(hash.as_ref());
+            representative
+        }
+
+        fn mldsa_signing(self) -> &'static PqdsaSigningAlgorithm {
+            match self {
+                Self::MlDsa44Ed25519 => &ML_DSA_44_SIGNING,
+            }
+        }
+
+        fn mldsa_verification(self) -> &'static PqdsaVerificationAlgorithm {
+            match self {
+                Self::MlDsa44Ed25519 => &ML_DSA_44,
+            }
+        }
+
+        fn classic_verification(self) -> &'static dyn VerificationAlgorithm {
+            match self {
+                Self::MlDsa44Ed25519 => &signature::ED25519,
+            }
+        }
+
+        fn label(self) -> &'static [u8] {
+            match self {
+                Self::MlDsa44Ed25519 => b"COMPSIG-MLDSA44-Ed25519-SHA512",
+            }
+        }
+
+        fn pkcs8_prefix(self) -> &'static [u8] {
+            match self {
+                Self::MlDsa44Ed25519 => SshMlDsa44Ed25519Key::PKCS8_PREFIX,
+            }
+        }
+
+        fn private_len(self) -> usize {
+            match self {
+                Self::MlDsa44Ed25519 => SshMlDsa44Ed25519Key::SEEDS_LEN,
+            }
+        }
+
+        fn public_len(self) -> usize {
+            match self {
+                Self::MlDsa44Ed25519 => SshMlDsa44Ed25519Key::PUBLIC_LEN,
+            }
+        }
+
+        fn algorithm(self) -> PublicKeyAlgorithm<'static> {
+            match self {
+                Self::MlDsa44Ed25519 => PublicKeyAlgorithm::MlDsa44Ed25519,
+            }
+        }
+    }
+
+    const MLDSA_SEED_LEN: usize = 32;
     const PREFIX: &[u8] = b"CompositeAlgorithmSignatures2025";
-    const LABEL: &[u8] = b"COMPSIG-MLDSA44-Ed25519-SHA512";
 }
 
 struct Ed25519SigningKey {
