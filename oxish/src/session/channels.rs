@@ -34,20 +34,18 @@ pub(crate) struct Channels {
 }
 
 impl Channels {
-    /// Drive the channels' terminals forward
+    /// Poll all channels to update state and write outgoing messages
     ///
-    /// Forwards terminal output to the client, reaps exited shells and encodes the resulting
-    /// channel messages into `write`. Every channel is polled once per call; yields `Ready` if
-    /// any messages were encoded so that the caller can flush `write`, then call again to make
-    /// further progress.
-    pub(crate) fn poll_terminals(
+    /// Every channel is polled once per call; yields `Ready` if any messages were encoded so that
+    /// the caller can flush `write`, then call again to make further progress.
+    pub(crate) fn poll(
         &mut self,
         write: &mut WriteState,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Error>> {
         let mut sent = false;
         for (&local_id, channel) in self.channels.iter_mut() {
-            sent |= channel.poll_terminal(local_id, write, cx)?.is_ready();
+            sent |= channel.poll(local_id, write, cx)?.is_ready();
         }
 
         match sent {
@@ -359,10 +357,10 @@ struct Channel {
 }
 
 impl Channel {
-    /// Drive this channel's terminal forward
+    /// Poll this channel to update state and forward outgoing messages
     ///
     /// Yields `Ready` as soon as messages have been encoded into `write`.
-    fn poll_terminal(
+    fn poll(
         &mut self,
         local_id: u32,
         write: &mut WriteState,

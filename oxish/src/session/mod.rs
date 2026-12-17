@@ -69,7 +69,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Session<T> {
             let future = future::poll_fn(|cx| -> Poll<Result<Option<PacketHeader>, Error>> {
                 // No channel traffic may be sent while a key exchange is in progress
                 let terminals = match self.kx.in_progress() {
-                    false => self.channels.poll_terminals(&mut self.conn.write, cx)?,
+                    false => self.channels.poll(&mut self.conn.write, cx)?,
                     true => Poll::Pending,
                 };
 
