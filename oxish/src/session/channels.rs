@@ -25,7 +25,7 @@ use proto::{
 use tokio::time::{self, Sleep};
 use tracing::{debug, info, warn};
 
-use crate::{Error, platform::Terminal};
+use crate::{Error, platform::Process};
 
 #[derive(Default)]
 pub(crate) struct Channels {
@@ -71,7 +71,7 @@ impl Channels {
                 self.request(request, write, banner, options)
             }
             IncomingChannelMessage::Data(data) => match self.data(&data, write)? {
-                Some((terminal, data)) => Ok(terminal.write(data).await?),
+                Some((process, data)) => Ok(process.write(data).await?),
                 None => Ok(()),
             },
             IncomingChannelMessage::WindowAdjust(adjust) => Ok(self.adjust_window(&adjust)?),
@@ -108,7 +108,7 @@ impl Channels {
             maximum_packet_size: open.maximum_packet_size,
             env: Vec::new(),
             pty: None,
-            terminal: None,
+            process: None,
             close_sent: false,
         });
 
@@ -129,7 +129,7 @@ impl Channels {
 
         match request.r#type {
             ChannelRequestType::Shell | ChannelRequestType::Exec(_)
-                if channel.terminal.is_some() =>
+                if channel.process.is_some() =>
             {
                 warn!(channel_id = %request.recipient_channel, "refusing request for channel with running shell");
                 if request.want_reply {
@@ -172,7 +172,7 @@ impl Channels {
                     info!(channel_id = %request.recipient_channel, command, "running forced command from authorized key");
                 }
 
-                channel.start_terminal(command, &pty_req, write)?;
+                channel.start_process(command, &pty_req, write)?;
             }
             ChannelRequestType::Exec(exec) => {
                 let Ok(requested) = str::from_utf8(exec.command) else {
@@ -205,10 +205,10 @@ impl Channels {
                     None => requested,
                 };
 
-                channel.start_terminal(Some(command), &pty_req, write)?;
+                channel.start_process(Some(command), &pty_req, write)?;
             }
-            ChannelRequestType::WindowChange(window_change) => match &channel.terminal {
-                Some(TerminalState::Running(terminal)) => terminal.resize(&window_change)?,
+            ChannelRequestType::WindowChange(window_change) => match &channel.process {
+                Some(ProcessState::Running(process)) => process.resize(&window_change)?,
                 _ => warn!("window-change request without running terminal"),
             },
             // Should be sent by the server only, ignore when received from clients
@@ -266,7 +266,7 @@ impl Channels {
         &'s mut self,
         data: &'m ChannelData<'m>,
         write: &mut WriteState,
-    ) -> Result<Option<(&'s mut Terminal, &'m [u8])>, ProtoError> {
+    ) -> Result<Option<(&'s mut Process, &'m [u8])>, ProtoError> {
         let Some(channel) = self.channels.get_mut(&data.recipient_channel) else {
             return Err(ProtoError::InvalidPacket(
                 "channel data for unknown channel ID",
@@ -293,8 +293,8 @@ impl Channels {
         }
 
         debug!(len = %data.data.len(), "received channel data");
-        Ok(match &mut channel.terminal {
-            Some(TerminalState::Running(terminal)) => Some((terminal, &data.data)),
+        Ok(match &mut channel.process {
+            Some(ProcessState::Running(process)) => Some((process, &data.data)),
             _ => None,
         })
     }
@@ -326,13 +326,13 @@ impl Channels {
 
         // The client is no longer listening for output or exit status, so kill the shell (if
         // any) and drop the channel. Tokio reaps the killed process in the background once the
-        // `Terminal` is dropped.
-        match &mut channel.terminal {
+        // `Process` is dropped.
+        match &mut channel.process {
             Some(
-                TerminalState::Running(terminal) | TerminalState::Exiting(Exiting { terminal, .. }),
+                ProcessState::Running(process) | ProcessState::Exiting(Exiting { process, .. }),
             ) => {
                 debug!(channel_id = %close.recipient_channel, "received channel close from client; killing shell");
-                terminal.start_kill();
+                process.start_kill();
             }
             _ => {
                 debug!(channel_id = %close.recipient_channel, "received channel close from client; removing")
@@ -352,7 +352,7 @@ struct Channel {
     maximum_packet_size: u32,
     env: Vec<(String, String)>,
     pty: Option<PtyReq<'static>>,
-    terminal: Option<TerminalState>,
+    process: Option<ProcessState>,
     close_sent: bool,
 }
 
@@ -367,14 +367,14 @@ impl Channel {
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Error>> {
         let limit = self.send_limit();
-        let Some(state) = &mut self.terminal else {
+        let Some(state) = &mut self.process else {
             return Poll::Pending;
         };
 
-        let terminal = match state {
-            TerminalState::Running(terminal) => terminal,
-            TerminalState::Closed => return Poll::Pending,
-            TerminalState::Exiting(exiting) => {
+        let process = match state {
+            ProcessState::Running(process) => process,
+            ProcessState::Closed => return Poll::Pending,
+            ProcessState::Exiting(exiting) => {
                 let status = match ready!(exiting.poll_wait(cx)) {
                     Some(Ok(status)) => status.code().map(|code| code as u32),
                     Some(Err(error)) => {
@@ -383,18 +383,18 @@ impl Channel {
                     }
                     // A killed shell has no exit code to forward, so close the channel
                     // right away. Tokio reaps the killed process in the background once
-                    // the `Terminal` is dropped.
+                    // the `Process` is dropped.
                     None => {
                         warn!(
                             channel = local_id,
                             "shell did not exit after PTY EOF; killing"
                         );
-                        exiting.terminal.start_kill();
+                        exiting.process.start_kill();
                         None
                     }
                 };
 
-                self.terminal = Some(TerminalState::Closed);
+                self.process = Some(ProcessState::Closed);
                 debug_assert!(!self.close_sent);
                 if let Some(status) = status {
                     write.encode(&ChannelRequest {
@@ -420,16 +420,15 @@ impl Channel {
             _ => &mut buf,
         };
 
-        match terminal.poll_read(writable, cx) {
+        match process.poll_read(writable, cx) {
             // The PTY can report EOF slightly before the shell becomes reapable, so
             // hold the channel open until the shell has been waited on; its exit
             // status must reach the client before the channel close. PTY EOF only
             // means all user fds were closed, not that the shell exited, so bound
             // the wait with a grace period after which the shell is killed.
             Poll::Ready(Ok(0)) => {
-                if let TerminalState::Running(terminal) = mem::replace(state, TerminalState::Closed)
-                {
-                    *state = TerminalState::Exiting(Exiting::new(terminal));
+                if let ProcessState::Running(process) = mem::replace(state, ProcessState::Closed) {
+                    *state = ProcessState::Exiting(Exiting::new(process));
                 }
 
                 write.encode(&ChannelEof {
@@ -438,8 +437,8 @@ impl Channel {
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(error)) => {
-                terminal.start_kill();
-                warn!(%error, "error reading from terminal");
+                process.start_kill();
+                warn!(%error, "error reading from process");
                 Poll::Ready(Err(error.into()))
             }
             Poll::Ready(Ok(n)) => {
@@ -489,13 +488,13 @@ impl Channel {
     /// Spawn the user's shell on a new PTY and open the receive window for its input
     ///
     /// The shell runs `command` if there is one, and is an interactive login shell otherwise.
-    fn start_terminal(
+    fn start_process(
         &mut self,
         command: Option<&str>,
         pty_req: &PtyReq<'_>,
         write: &mut WriteState,
     ) -> Result<(), Error> {
-        self.terminal = Some(TerminalState::Running(Terminal::spawn(
+        self.process = Some(ProcessState::Running(Process::spawn(
             command, pty_req, &self.env,
         )?));
 
@@ -520,15 +519,15 @@ impl Channel {
     }
 }
 
-enum TerminalState {
-    Running(Terminal),
+enum ProcessState {
+    Running(Process),
     /// Waiting to reap the exited shell, until the deadline
     Exiting(Exiting),
     /// Exit status (if any) and close have been sent; waiting for the client's close
     Closed,
 }
 
-impl fmt::Debug for TerminalState {
+impl fmt::Debug for ProcessState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Running(_) => f.debug_tuple("Running").field(&"...").finish(),
@@ -540,21 +539,21 @@ impl fmt::Debug for TerminalState {
 
 /// A shell that is expected to close before a deadline
 struct Exiting {
-    terminal: Terminal,
+    process: Process,
     deadline: Pin<Box<Sleep>>,
 }
 
 impl Exiting {
-    fn new(terminal: Terminal) -> Self {
+    fn new(process: Process) -> Self {
         Self {
-            terminal,
+            process,
             deadline: Box::pin(time::sleep(EXIT_GRACE_PERIOD)),
         }
     }
 
     /// Check if the shell has exited, yielding `None` if the deadline passes first
     fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<ExitStatus>>> {
-        if let Poll::Ready(result) = self.terminal.poll_wait(cx) {
+        if let Poll::Ready(result) = self.process.poll_wait(cx) {
             return Poll::Ready(Some(result));
         }
 

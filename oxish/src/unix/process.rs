@@ -30,12 +30,12 @@ use tokio::{
 };
 use tracing::{debug, warn};
 
-pub(crate) struct Terminal {
-    pty: AsyncFd<OwnedFd>,
+pub(crate) struct Process {
+    io: Io,
     child: Child,
 }
 
-impl Terminal {
+impl Process {
     pub(crate) fn spawn(
         command: Option<&str>,
         req: &PtyReq<'_>,
@@ -98,13 +98,14 @@ impl Terminal {
         Ok(Self {
             // SAFETY: `controller` is an open `OwnedFd` that the `AsyncFd` takes ownership of,
             // so it stays open until dropped; we never swap it out via `get_mut()`.
-            pty: unsafe { AsyncFd::register(controller)? },
+            io: Io::Pty(unsafe { AsyncFd::register(controller)? }),
             child,
         })
     }
 
     /// Resize the PTY window (in response to a window-change request)
     pub(crate) fn resize(&self, size: &WindowChange) -> io::Result<()> {
+        let Io::Pty(pty) = &self.io;
         let winsize = Winsize {
             ws_col: size.cols as u16,
             ws_row: size.rows as u16,
@@ -113,15 +114,16 @@ impl Terminal {
         };
 
         debug!(?size, "resizing PTY window");
-        termios::tcsetwinsize(self.pty.get_ref(), winsize)?;
+        termios::tcsetwinsize(pty.get_ref(), winsize)?;
         Ok(())
     }
 
-    /// Write data to the PTY (sends input to the shell)
+    /// Write data to the process's input
     pub(crate) async fn write(&self, data: &[u8]) -> io::Result<()> {
+        let Io::Pty(pty) = &self.io;
         let mut rest = data;
         while !rest.is_empty() {
-            let mut guard = self.pty.writable().await?;
+            let mut guard = pty.writable().await?;
             let result = guard.try_io(|inner| {
                 write(inner.get_ref(), rest)
                     .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))
@@ -138,14 +140,15 @@ impl Terminal {
         Ok(())
     }
 
-    /// Read data from the PTY (receives output from the shell)
+    /// Read output from the process
     pub(crate) fn poll_read(
         &mut self,
         buf: &mut [u8],
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<usize>> {
+        let Io::Pty(pty) = &mut self.io;
         loop {
-            let mut guard = match ready!(self.pty.poll_read_ready_mut(cx)) {
+            let mut guard = match ready!(pty.poll_read_ready_mut(cx)) {
                 Ok(guard) => guard,
                 Err(err) => return Poll::Ready(Err(err)),
             };
@@ -178,9 +181,15 @@ impl Terminal {
     /// Use [`Self::poll_wait()`] after calling this to reap the zombie process.
     pub(crate) fn start_kill(&mut self) {
         if let Err(error) = self.child.start_kill() {
-            warn!(%error, "error killing terminal");
+            warn!(%error, "error killing process");
         }
     }
+}
+
+/// How the process's standard I/O is connected
+enum Io {
+    /// Input and output both go through the controller side of a PTY
+    Pty(AsyncFd<OwnedFd>),
 }
 
 /// Apply SSH terminal modes to a PTY.
