@@ -109,6 +109,7 @@ impl Channels {
             receive_window: 0,
             maximum_packet_size: open.maximum_packet_size,
             env: Vec::new(),
+            pty: None,
             terminal: None,
             close_sent: false,
         });
@@ -129,8 +130,17 @@ impl Channels {
         };
 
         match request.r#type {
+            ChannelRequestType::Shell | ChannelRequestType::Exec(_)
+                if channel.terminal.is_some() =>
+            {
+                warn!(channel_id = %request.recipient_channel, "refusing request for channel with running shell");
+                if request.want_reply {
+                    write.encode(&channel.failure())?;
+                }
+                return Ok(());
+            }
             ChannelRequestType::PtyReq(pty_req) => {
-                channel.terminal = Some(TerminalState::Requested(pty_req.into_owned()));
+                channel.pty = Some(pty_req.into_owned());
             }
             ChannelRequestType::Env(env) => {
                 const ALLOW_ENV: &[&str] = &["TZ", "LANG"];
@@ -153,7 +163,7 @@ impl Channels {
                 }
             }
             ChannelRequestType::Shell => {
-                let Some(TerminalState::Requested(pty_req)) = channel.terminal.take() else {
+                let Some(pty_req) = channel.pty.take() else {
                     return Err(
                         ProtoError::InvalidPacket("shell request without prior pty-req").into(),
                     );
@@ -176,17 +186,13 @@ impl Channels {
                     return Ok(());
                 };
 
-                let pty_req = match channel.terminal.take() {
-                    Some(TerminalState::Requested(pty_req)) => pty_req,
-                    state => {
-                        channel.terminal = state;
-                        // TODO: support non-PTY exec channel also
-                        warn!(channel_id = %request.recipient_channel, "refusing exec request without pending pty-req");
-                        if request.want_reply {
-                            write.encode(&channel.failure())?;
-                        }
-                        return Ok(());
+                let Some(pty_req) = channel.pty.take() else {
+                    // TODO: support non-PTY exec channel also
+                    warn!(channel_id = %request.recipient_channel, "refusing exec request without pending pty-req");
+                    if request.want_reply {
+                        write.encode(&channel.failure())?;
                     }
+                    return Ok(());
                 };
 
                 let command = match options.command.as_deref() {
@@ -347,6 +353,7 @@ struct Channel {
     receive_window: u32,
     maximum_packet_size: u32,
     env: Vec<(String, String)>,
+    pty: Option<PtyReq<'static>>,
     terminal: Option<TerminalState>,
     close_sent: bool,
 }
@@ -368,7 +375,7 @@ impl Channel {
 
         let terminal = match state {
             TerminalState::Running(terminal) => terminal,
-            TerminalState::Requested(_) | TerminalState::Closed => return Poll::Pending,
+            TerminalState::Closed => return Poll::Pending,
             TerminalState::Exiting(exiting) => {
                 let status = match ready!(exiting.poll_wait(cx)) {
                     Some(Ok(status)) => status.code().map(|code| code as u32),
@@ -516,7 +523,6 @@ impl Channel {
 }
 
 enum TerminalState {
-    Requested(PtyReq<'static>),
     Running(Terminal),
     /// Waiting to reap the exited shell, until the deadline
     Exiting(Exiting),
@@ -527,7 +533,6 @@ enum TerminalState {
 impl fmt::Debug for TerminalState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Requested(req) => f.debug_tuple("Requested").field(req).finish(),
             Self::Running(_) => f.debug_tuple("Running").field(&"...").finish(),
             Self::Exiting(exiting) => f.debug_tuple("Exiting").field(exiting).finish(),
             Self::Closed => f.debug_tuple("Closed").finish(),
