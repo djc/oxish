@@ -12,7 +12,7 @@ categories = ["network-programming", "cryptography"]
 
 [dependencies]
 graviola = { workspace = true }
-proto = { package = "oxish-proto", version = "0.2", path = "../oxish-proto" }
+proto = { package = "oxish-proto", version = "0.2", path = "../oxish-proto", default-features = false }
 zeroize = { workspace = true }
 
 [lints]

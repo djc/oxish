@@ -1,6 +1,9 @@
+use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use core::str::{self, FromStr};
+#[cfg(feature = "std")]
 use std::{fs, path::Path};
 
+#[cfg(feature = "std")]
 use tracing::warn;
 use zeroize::Zeroizing;
 
@@ -23,6 +26,7 @@ impl HostKeys {
     ///
     /// Files that cannot be read or parsed are skipped. Only supports
     /// unencrypted keys for now.
+    #[cfg(feature = "std")]
     pub fn from_files(
         paths: impl Iterator<Item = impl AsRef<Path>>,
         provider: &dyn CryptoProvider,
@@ -409,6 +413,7 @@ impl SshPrivateKey {
         })
     }
 
+    #[cfg(any(feature = "std", test))]
     fn to_pkcs8(&self) -> Zeroizing<Vec<u8>> {
         match self {
             Self::Ed25519(key) => key.to_pkcs8(),
@@ -532,6 +537,7 @@ impl SshEcdsaKey {
         Err(ProtoError::InvalidHostKey("unexpected ecdsa pkcs8 layout"))
     }
 
+    #[cfg(any(feature = "std", test))]
     fn to_pkcs8(&self) -> Zeroizing<Vec<u8>> {
         let (prefix, middle) = (self.curve.pkcs8_prefix(), self.curve.pkcs8_middle());
         let mut pkcs8 = Zeroizing::new(Vec::with_capacity(
@@ -716,6 +722,7 @@ impl SshEd25519Key {
         Ok(key)
     }
 
+    #[cfg(any(feature = "std", test))]
     fn to_pkcs8(&self) -> Zeroizing<Vec<u8>> {
         let mut pkcs8 = Zeroizing::new(Vec::with_capacity(Self::PKCS8_PREFIX.len() + 32));
         pkcs8.extend_from_slice(Self::PKCS8_PREFIX);

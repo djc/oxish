@@ -4,9 +4,13 @@
 //! related documents.
 
 #![warn(missing_docs, unsafe_code, clippy::std_instead_of_alloc)]
+#![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
+use alloc::{string::String, vec::Vec};
 use core::{fmt, str};
 
 use thiserror::Error;
@@ -671,6 +675,7 @@ pub enum ProtoError {
     #[error("failed to parse identification: {0}")]
     Identification(#[from] IdentificationError),
     /// An I/O error occurred
+    #[cfg(feature = "std")]
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     /// The input was too short to decode a complete message
