@@ -1,4 +1,9 @@
-use alloc::borrow::Cow;
+use alloc::{
+    borrow::{Cow, ToOwned},
+    boxed::Box,
+    vec,
+    vec::Vec,
+};
 use core::{fmt, mem};
 
 use tracing::debug;

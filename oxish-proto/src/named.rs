@@ -1,4 +1,4 @@
-use alloc::borrow::Cow;
+use alloc::{borrow::Cow, string::ToString, vec::Vec};
 use core::{fmt, str};
 
 use crate::{Decode, Decoded, Encode, ProtoError, crypto::KeyLengths};

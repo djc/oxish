@@ -1,4 +1,10 @@
-use alloc::{borrow::Cow, sync::Arc};
+use alloc::{
+    borrow::{Cow, ToOwned},
+    string::String,
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
 use core::{fmt, str};
 
 use tracing::{debug, warn};
@@ -728,6 +734,8 @@ impl<'a> TryFrom<IncomingPacket<'a>> for ServiceRequest<'a> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use super::*;
 
     #[test]

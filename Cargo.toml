@@ -11,7 +11,7 @@ anyhow = "1.0.95"
 aws-lc-rs = { version = "1.20", features = ["prebuilt-nasm"] }
 bitflags = "2"
 clap = { version = "4.5.24", features = ["derive"] }
-data-encoding = "2.10"
+data-encoding = { version = "2.10", default-features = false }
 graviola = "0.4"
 libc = "0.2"
 listenfd = "1.0.2"
@@ -19,10 +19,10 @@ serde = { version = "1", features = ["derive"] }
 sha1 = "0.11"
 sha2 = "0.11"
 tempfile = "3.27"
-thiserror = "2.0.9"
+thiserror = { version = "2.0.9", default-features = false }
 tokio = { version = "1.42", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
-tracing = "0.1.41"
+tracing = { version = "0.1.41", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 rustix = { version = "1", features = ["termios", "pty", "process", "fs", "net", "stdio"] }
 zeroize = "1"

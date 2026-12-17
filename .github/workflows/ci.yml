@@ -25,6 +25,7 @@ jobs:
         with:
           toolchain: ${{ matrix.rust }}
       - run: cargo check --all-targets
+      - run: cargo check -p oxish-proto --no-default-features # no std
       - run: cargo check -p oxish --no-default-features --features aws-lc
       - run: cargo test --features graviola,aws-lc -- --include-ignored
       - run: cargo test -p oxish-aws-lc --features unstable

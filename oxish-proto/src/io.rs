@@ -1,4 +1,6 @@
+use alloc::{boxed::Box, vec::Vec};
 use core::{fmt, iter};
+#[cfg(feature = "std")]
 use std::io;
 
 use tracing::debug;
@@ -326,6 +328,7 @@ impl WriteState {
     }
 
     /// Process the result of writing buffered data to the transport stream
+    #[cfg(feature = "std")]
     pub fn written(&mut self, result: Result<usize, io::Error>) -> Result<(), io::Error> {
         let written = result?;
         if written == 0 {

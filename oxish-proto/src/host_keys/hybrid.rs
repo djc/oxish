@@ -1,3 +1,5 @@
+use alloc::{boxed::Box, vec::Vec};
+
 use zeroize::Zeroizing;
 
 use crate::{Decode, Decoded, Encode, ProtoError, key_exchange::encode_mpint};
@@ -42,6 +44,7 @@ impl SshMlDsa44Ed25519Key {
         Ok(key)
     }
 
+    #[cfg(any(feature = "std", test))]
     pub(super) fn to_pkcs8(&self) -> Zeroizing<Vec<u8>> {
         let mut pkcs8 = Zeroizing::new(Vec::with_capacity(
             Self::PKCS8_PREFIX.len() + Self::SEEDS_LEN,
@@ -153,6 +156,7 @@ impl SshMlDsa87P384Key {
         Ok(key)
     }
 
+    #[cfg(any(feature = "std", test))]
     pub(super) fn to_pkcs8(&self) -> Zeroizing<Vec<u8>> {
         let mut pkcs8 = Zeroizing::new(Vec::with_capacity(
             Self::PKCS8_PREFIX.len() + Self::PRIVATE_LEN,
