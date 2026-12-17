@@ -1,5 +1,5 @@
+use alloc::{borrow::Cow, collections::BTreeMap};
 use core::{fmt, str};
-use std::{borrow::Cow, collections::BTreeMap};
 
 use tracing::warn;
 

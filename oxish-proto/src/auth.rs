@@ -1,5 +1,5 @@
+use alloc::{borrow::Cow, sync::Arc};
 use core::{fmt, str};
-use std::{borrow::Cow, sync::Arc};
 
 use tracing::{debug, warn};
 

@@ -1,5 +1,5 @@
+use alloc::sync::Arc;
 use core::{error::Error as StdError, fmt};
-use std::sync::Arc;
 
 use zeroize::Zeroize;
 

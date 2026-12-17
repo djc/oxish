@@ -3,7 +3,9 @@
 //! Message types and state machines for the SSH protocol as specified in RFC 4250 through 4254 and
 //! related documents.
 
-#![warn(missing_docs, unsafe_code)]
+#![warn(missing_docs, unsafe_code, clippy::std_instead_of_alloc)]
+
+extern crate alloc;
 
 use core::{fmt, str};
 

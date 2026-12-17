@@ -1,5 +1,5 @@
+use alloc::borrow::Cow;
 use core::{fmt, str};
-use std::borrow::Cow;
 
 use crate::{Decode, Decoded, Encode, ProtoError, crypto::KeyLengths};
 
