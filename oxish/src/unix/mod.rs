@@ -40,8 +40,8 @@ use crate::{
     session::{Channels, Session},
 };
 
-mod terminal;
-pub(crate) use terminal::Terminal;
+mod process;
+pub(crate) use process::Process;
 
 /// Spawn a child process for the authenticated session
 ///
