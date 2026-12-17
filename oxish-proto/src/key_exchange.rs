@@ -1,5 +1,5 @@
+use alloc::borrow::Cow;
 use core::{fmt, mem};
-use std::borrow::Cow;
 
 use tracing::debug;
 
