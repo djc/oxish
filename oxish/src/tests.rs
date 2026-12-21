@@ -23,7 +23,11 @@ use proto::{
 };
 use tempfile::TempDir;
 use tokio::{
-    io::AsyncWriteExt, net::TcpListener, process::Command, sync::OnceCell, task::JoinHandle,
+    io::AsyncWriteExt,
+    net::TcpListener,
+    process::{Child, Command},
+    sync::OnceCell,
+    task::JoinHandle,
     time::timeout,
 };
 use zeroize::Zeroizing;
@@ -227,6 +231,51 @@ async fn no_spawn() {
         )
         .await
         .unwrap();
+}
+
+/// Check that a source address is refused after repeatedly failing to authenticate
+#[cfg(feature = "graviola")]
+#[tokio::test]
+async fn penalties() {
+    subscribe();
+
+    let provider = graviola::DEFAULT_PROVIDER;
+    let algorithm = PublicKeyAlgorithm::Ed25519;
+    let (key_dir, users) = store(&algorithm, None, provider).await.unwrap();
+    // A key that is not authorized for the user
+    let (unauthorized_dir, _) = store(&algorithm, None, provider).await.unwrap();
+    let (_, pkcs8) = provider.generate_signing_key(&algorithm).unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Authentication never succeeds here, so the session binary is not needed
+    let server = Server::new(
+        users,
+        HostKeys::new([Zeroizing::new(pkcs8)].into_iter(), provider).unwrap(),
+        PathBuf::new(),
+        provider,
+    )
+    .unwrap();
+
+    // Each failed authentication adds 5s of penalty time, which only becomes active once it
+    // exceeds 15s; the connection that crosses that threshold is still served
+    for _ in 0..4 {
+        let mut client = CliClient::new(addr, &unauthorized_dir.path().join("key")).spawn();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let error = server.accept(stream, peer).await.unwrap_err();
+        assert_eq!(error.to_string(), "authentication failed");
+        assert!(!client.wait().await.unwrap().success());
+    }
+
+    // Now the source address is refused, even for a client with an authorized key
+    let mut client = CliClient::new(addr, &key_dir.path().join("key")).spawn();
+    let (stream, peer) = listener.accept().await.unwrap();
+    let error = server.accept(stream, peer).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "source address penalized (failed authentication)"
+    );
+    drop(server);
+    assert!(!client.wait().await.unwrap().success());
 }
 
 /// Check that a `command` key option replaces the command the client asked to run
@@ -480,6 +529,20 @@ impl CliClient {
             cmd,
             command: None,
         }
+    }
+
+    /// Spawn the client in batch mode, without a command or input
+    fn spawn(mut self) -> Child {
+        self.cmd
+            .args(["-o", "BatchMode=yes"])
+            .arg(format!("{USER}@{}", self.addr.ip()))
+            .arg("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
     }
 
     async fn assert_run(
