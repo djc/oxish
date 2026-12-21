@@ -286,6 +286,12 @@ impl AuthenticationState {
                             options,
                         }))
                     }
+                    Err(error) if error.is_panic() => {
+                        error!("signature verification panicked");
+                        penalty.crashed();
+                        send_auth_failed(write)?;
+                        Ok(Self::AwaitAuthRequest { cached, attempts })
+                    }
                     _ => {
                         send_auth_failed(write)?;
                         Ok(Self::AwaitAuthRequest { cached, attempts })
@@ -500,8 +506,16 @@ const SUPPORTED_METHODS: &[MethodName<'_>] = &[MethodName::PublicKey];
 #[cfg(test)]
 mod tests {
     use core::net::{Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
 
-    use proto::{Encode, ReadState};
+    use proto::{
+        Encode, ReadState,
+        crypto::{
+            Hash, KeyExchange, KeySourceSide, OpeningKey, SealingKey, SecureRandom, SigningKey,
+            SupportedAlgorithms, VerifyingKey,
+        },
+        named::KeyExchangeAlgorithm,
+    };
     use tokio::io::{AsyncWriteExt, duplex};
 
     use super::*;
@@ -568,6 +582,19 @@ mod tests {
         assert_eq!(
             penalty(&messages, DEFAULT_PROVIDER).await,
             Some(Penalty::InvalidUser)
+        );
+    }
+
+    /// A panic while verifying a signature is penalized as a crash
+    #[tokio::test]
+    async fn verify_panic() {
+        let messages = [
+            service_request(),
+            auth_request(USER, "ssh-connection", Some(&[0; 64])),
+        ];
+        assert_eq!(
+            penalty(&messages, &PanicOnVerify).await,
+            Some(Penalty::Crash)
         );
     }
 
@@ -653,6 +680,74 @@ mod tests {
     impl Encode for Raw<'_> {
         fn encode(&self, buf: &mut Vec<u8>) {
             buf.extend_from_slice(self.0);
+        }
+    }
+
+    /// Provider that panics when verifying a signature
+    struct PanicOnVerify;
+
+    impl CryptoProvider for PanicOnVerify {
+        fn generate_signing_key(
+            &self,
+            algorithm: &PublicKeyAlgorithm<'_>,
+        ) -> Result<(Box<dyn SigningKey>, Vec<u8>), CryptoError> {
+            DEFAULT_PROVIDER.generate_signing_key(algorithm)
+        }
+
+        fn signing_key_from_pkcs8(&self, pkcs8: &[u8]) -> Result<Box<dyn SigningKey>, CryptoError> {
+            DEFAULT_PROVIDER.signing_key_from_pkcs8(pkcs8)
+        }
+
+        fn verifying_key(
+            &self,
+            _: &[u8],
+            _: &PublicKeyAlgorithm<'_>,
+        ) -> Result<Arc<dyn VerifyingKey>, CryptoError> {
+            Ok(Arc::new(Self))
+        }
+
+        fn opening_key(
+            &self,
+            counter: u64,
+            source: &KeySourceSide,
+        ) -> Result<Box<dyn OpeningKey>, CryptoError> {
+            DEFAULT_PROVIDER.opening_key(counter, source)
+        }
+
+        fn sealing_key(
+            &self,
+            counter: u64,
+            source: &KeySourceSide,
+        ) -> Result<Box<dyn SealingKey>, CryptoError> {
+            DEFAULT_PROVIDER.sealing_key(counter, source)
+        }
+
+        fn key_exchange(
+            &self,
+            algorithm: &KeyExchangeAlgorithm<'_>,
+        ) -> Result<&'static dyn KeyExchange, CryptoError> {
+            DEFAULT_PROVIDER.key_exchange(algorithm)
+        }
+
+        fn hash(
+            &self,
+            algorithm: &KeyExchangeAlgorithm<'_>,
+        ) -> Result<&'static dyn Hash, CryptoError> {
+            DEFAULT_PROVIDER.hash(algorithm)
+        }
+
+        fn supported_algorithms(&self) -> SupportedAlgorithms {
+            DEFAULT_PROVIDER.supported_algorithms()
+        }
+
+        fn secure_random(&self) -> &'static dyn SecureRandom {
+            DEFAULT_PROVIDER.secure_random()
+        }
+    }
+
+    impl VerifyingKey for PanicOnVerify {
+        fn verify(&self, _: &[u8], _: &[u8]) -> Result<(), CryptoError> {
+            panic!("signature verification failed unexpectedly");
         }
     }
 

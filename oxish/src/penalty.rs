@@ -187,7 +187,16 @@ impl PendingPenalty<'_> {
     ///
     /// This takes precedence over failed authentication attempts for valid users.
     pub(crate) fn invalid_user(&mut self) {
-        self.reason = Some(Penalty::InvalidUser);
+        if self.reason != Some(Penalty::Crash) {
+            self.reason = Some(Penalty::InvalidUser);
+        }
+    }
+
+    /// Record that handling the connection caused a crash that did not unwind through it
+    ///
+    /// For example, a panic in a blocking task that was caught by joining it.
+    pub(crate) fn crashed(&mut self) {
+        self.reason = Some(Penalty::Crash);
     }
 }
 
@@ -435,6 +444,19 @@ mod tests {
             Penalty::InvalidUser.duration(),
             Penalty::AuthFail.duration()
         );
+    }
+
+    #[test]
+    fn crashed() {
+        let penalties = Penalties::default();
+        let addr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+
+        let mut penalty = penalties.pending(addr);
+        penalty.attempted();
+        penalty.crashed();
+        penalty.invalid_user();
+        penalty.timed_out();
+        assert_eq!(penalty.reason, Some(Penalty::Crash));
     }
 
     /// Panics in tasks drop the task's future while unwinding, so they are penalized as crashes
