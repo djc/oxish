@@ -17,12 +17,13 @@ use tokio::{
 };
 use tracing::{debug, error, info, instrument, warn};
 
-use crate::{Connection, Error, Reader, RootPolicy};
+use crate::{Connection, Error, Reader, RootPolicy, penalty::PendingPenalty};
 
-#[instrument(name = "authentication", skip(session_id, conn, store, provider), fields(addr = %conn.addr))]
+#[instrument(name = "authentication", skip(session_id, conn, penalty, store, provider), fields(addr = %conn.addr))]
 pub(crate) async fn authenticate<T: AsyncRead + AsyncWrite + Unpin>(
     session_id: &Digest,
     conn: &mut Connection<T>,
+    penalty: &mut PendingPenalty<'_>,
     store: &dyn UserStore,
     root_policy: RootPolicy,
     provider: &dyn CryptoProvider,
@@ -38,6 +39,7 @@ pub(crate) async fn authenticate<T: AsyncRead + AsyncWrite + Unpin>(
                     packet,
                     session_id,
                     &mut conn.write,
+                    penalty,
                     store,
                     root_policy,
                     provider,
@@ -80,13 +82,16 @@ pub(crate) async fn authenticate<T: AsyncRead + AsyncWrite + Unpin>(
 
             (error, disconnect)
         }
-        Err(_) => (
-            Error::Io(io::Error::from(io::ErrorKind::TimedOut)),
-            Disconnect {
-                reason_code: DisconnectReason::ByApplication,
-                description: "authentication timed out",
-            },
-        ),
+        Err(_) => {
+            penalty.timed_out();
+            (
+                Error::Io(io::Error::from(io::ErrorKind::TimedOut)),
+                Disconnect {
+                    reason_code: DisconnectReason::ByApplication,
+                    description: "authentication timed out",
+                },
+            )
+        }
     };
 
     conn.write.encode(&disconnect)?;
@@ -106,11 +111,13 @@ enum AuthenticationState {
 }
 
 impl AuthenticationState {
+    #[expect(clippy::too_many_arguments)]
     pub(crate) async fn handle(
         self,
         packet: IncomingPacket<'_>,
         session_id: &Digest,
         write: &mut WriteState,
+        penalty: &mut PendingPenalty<'_>,
         store: &dyn UserStore,
         root_policy: RootPolicy,
         provider: &dyn CryptoProvider,
@@ -145,6 +152,7 @@ impl AuthenticationState {
                 },
                 MessageType::UserAuthRequest,
             ) => {
+                penalty.attempted();
                 attempts -= 1;
                 if attempts == 0 {
                     error!("too many authentication attempts");
@@ -154,6 +162,9 @@ impl AuthenticationState {
                 let user_auth_request = UserAuthRequest::try_from(packet)?;
                 debug!(?user_auth_request, "received user auth request");
                 if user_auth_request.service_name != ServiceName::Connection {
+                    // Like OpenSSH, treat requests for other services as coming from an invalid
+                    // user
+                    penalty.invalid_user();
                     error!(
                         service_name = ?user_auth_request.service_name,
                         "unsupported service requested"
@@ -179,6 +190,7 @@ impl AuthenticationState {
                     _ => {
                         let Ok(name) = Username::try_from(user_auth_request.user_name.to_owned())
                         else {
+                            penalty.invalid_user();
                             send_auth_failed(write)?;
                             return Ok(Self::AwaitAuthRequest { cached, attempts });
                         };
@@ -189,7 +201,10 @@ impl AuthenticationState {
                                 CachedUser { data: user, keys }
                             }
                             // To signature be still checked against `fake_key()` below
-                            None => CachedUser::fake(name),
+                            None => {
+                                penalty.invalid_user();
+                                CachedUser::fake(name)
+                            }
                         })
                     }
                 };
@@ -270,6 +285,12 @@ impl AuthenticationState {
                             user: user.data,
                             options,
                         }))
+                    }
+                    Err(error) if error.is_panic() => {
+                        error!("signature verification panicked");
+                        penalty.crashed();
+                        send_auth_failed(write)?;
+                        Ok(Self::AwaitAuthRequest { cached, attempts })
                     }
                     _ => {
                         send_auth_failed(write)?;
@@ -484,8 +505,24 @@ const SUPPORTED_METHODS: &[MethodName<'_>] = &[MethodName::PublicKey];
 
 #[cfg(test)]
 mod tests {
+    use core::net::{Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+
+    use proto::{
+        Encode, ReadState,
+        crypto::{
+            Hash, KeyExchange, KeySourceSide, OpeningKey, SealingKey, SecureRandom, SigningKey,
+            SupportedAlgorithms, VerifyingKey,
+        },
+        named::KeyExchangeAlgorithm,
+    };
+    use tokio::io::{AsyncWriteExt, duplex};
+
     use super::*;
-    use crate::DEFAULT_PROVIDER;
+    use crate::{
+        DEFAULT_PROVIDER,
+        penalty::{Penalties, Penalty},
+    };
 
     #[test]
     fn parse_fake_keys() {
@@ -493,4 +530,228 @@ mod tests {
         fake_key(&PublicKeyAlgorithm::EcdsaSha2Nistp384, DEFAULT_PROVIDER).unwrap();
         fake_key(&PublicKeyAlgorithm::Ed25519, DEFAULT_PROVIDER).unwrap();
     }
+
+    #[tokio::test]
+    async fn no_attempt() {
+        assert_eq!(
+            penalty(&[service_request()], DEFAULT_PROVIDER).await,
+            Some(Penalty::NoAuth)
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_attempt() {
+        let messages = [
+            service_request(),
+            auth_request(USER, "ssh-connection", None),
+        ];
+        assert_eq!(
+            penalty(&messages, DEFAULT_PROVIDER).await,
+            Some(Penalty::AuthFail)
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_user() {
+        let messages = [
+            service_request(),
+            auth_request("unknown", "ssh-connection", None),
+        ];
+        assert_eq!(
+            penalty(&messages, DEFAULT_PROVIDER).await,
+            Some(Penalty::InvalidUser)
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_user_name() {
+        let messages = [
+            service_request(),
+            auth_request("invalid/name", "ssh-connection", None),
+        ];
+        assert_eq!(
+            penalty(&messages, DEFAULT_PROVIDER).await,
+            Some(Penalty::InvalidUser)
+        );
+    }
+
+    /// Like OpenSSH, requests for services other than `ssh-connection` count as an invalid user
+    #[tokio::test]
+    async fn unsupported_service() {
+        let messages = [service_request(), auth_request(USER, "ssh-other", None)];
+        assert_eq!(
+            penalty(&messages, DEFAULT_PROVIDER).await,
+            Some(Penalty::InvalidUser)
+        );
+    }
+
+    /// A panic while verifying a signature is penalized as a crash
+    #[tokio::test]
+    async fn verify_panic() {
+        let messages = [
+            service_request(),
+            auth_request(USER, "ssh-connection", Some(&[0; 64])),
+        ];
+        assert_eq!(
+            penalty(&messages, &PanicOnVerify).await,
+            Some(Penalty::Crash)
+        );
+    }
+
+    /// Authenticate a client that sends `messages` and then closes the connection
+    ///
+    /// Returns the penalty for the connection at the end of authentication. The only user is
+    /// [`USER`], with [`KEY`] as its authorized key.
+    async fn penalty(
+        messages: &[Vec<u8>],
+        provider: &'static dyn CryptoProvider,
+    ) -> Option<Penalty> {
+        let user = User {
+            name: Username::try_from(USER.to_owned()).unwrap(),
+            id: 1000,
+            gid: 1000,
+            home_dir: PathBuf::from("/var/empty"),
+            shell: PathBuf::from("/bin/sh"),
+        };
+        let key = AuthorizedKey::from_str(KEY, provider).unwrap();
+        let store = SingleUser::with_keys(user, vec![key]);
+
+        let mut client = WriteState::new(provider.secure_random());
+        for message in messages {
+            client.encode(&Raw(message)).unwrap();
+        }
+
+        let (mut stream, server) = duplex(65_536);
+        stream.write_all(client.buffered()).await.unwrap();
+        stream.shutdown().await.unwrap();
+
+        let mut conn = Connection {
+            stream: server,
+            addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 22)),
+            read: ReadState::default(),
+            write: WriteState::new(provider.secure_random()),
+        };
+
+        let penalties = Penalties::default();
+        let mut penalty = penalties.pending(conn.addr.ip());
+        let session_id = Digest::new(&[0; 32]);
+        let result = authenticate(
+            &session_id,
+            &mut conn,
+            &mut penalty,
+            &store,
+            RootPolicy::Deny,
+            provider,
+        )
+        .await;
+        assert!(result.is_err());
+        penalty.reason()
+    }
+
+    fn service_request() -> Vec<u8> {
+        let mut buf = vec![u8::from(MessageType::ServiceRequest)];
+        b"ssh-userauth"[..].encode(&mut buf);
+        buf
+    }
+
+    /// Build a `publickey` authentication request for [`KEY`]
+    fn auth_request(user: &str, service: &str, signature: Option<&[u8]>) -> Vec<u8> {
+        let mut buf = vec![u8::from(MessageType::UserAuthRequest)];
+        user.as_bytes().encode(&mut buf);
+        service.as_bytes().encode(&mut buf);
+        b"publickey"[..].encode(&mut buf);
+        buf.push(u8::from(signature.is_some()));
+        b"ssh-ed25519"[..].encode(&mut buf);
+        let blob = data_encoding::BASE64.decode(KEY.split(' ').nth(1).unwrap().as_bytes());
+        blob.unwrap().encode(&mut buf);
+        if let Some(signature) = signature {
+            let mut encoded = Vec::new();
+            b"ssh-ed25519"[..].encode(&mut encoded);
+            signature.encode(&mut encoded);
+            encoded.encode(&mut buf);
+        }
+        buf
+    }
+
+    /// A message payload that is already encoded
+    #[derive(Debug)]
+    struct Raw<'a>(&'a [u8]);
+
+    impl Encode for Raw<'_> {
+        fn encode(&self, buf: &mut Vec<u8>) {
+            buf.extend_from_slice(self.0);
+        }
+    }
+
+    /// Provider that panics when verifying a signature
+    struct PanicOnVerify;
+
+    impl CryptoProvider for PanicOnVerify {
+        fn generate_signing_key(
+            &self,
+            algorithm: &PublicKeyAlgorithm<'_>,
+        ) -> Result<(Box<dyn SigningKey>, Vec<u8>), CryptoError> {
+            DEFAULT_PROVIDER.generate_signing_key(algorithm)
+        }
+
+        fn signing_key_from_pkcs8(&self, pkcs8: &[u8]) -> Result<Box<dyn SigningKey>, CryptoError> {
+            DEFAULT_PROVIDER.signing_key_from_pkcs8(pkcs8)
+        }
+
+        fn verifying_key(
+            &self,
+            _: &[u8],
+            _: &PublicKeyAlgorithm<'_>,
+        ) -> Result<Arc<dyn VerifyingKey>, CryptoError> {
+            Ok(Arc::new(Self))
+        }
+
+        fn opening_key(
+            &self,
+            counter: u64,
+            source: &KeySourceSide,
+        ) -> Result<Box<dyn OpeningKey>, CryptoError> {
+            DEFAULT_PROVIDER.opening_key(counter, source)
+        }
+
+        fn sealing_key(
+            &self,
+            counter: u64,
+            source: &KeySourceSide,
+        ) -> Result<Box<dyn SealingKey>, CryptoError> {
+            DEFAULT_PROVIDER.sealing_key(counter, source)
+        }
+
+        fn key_exchange(
+            &self,
+            algorithm: &KeyExchangeAlgorithm<'_>,
+        ) -> Result<&'static dyn KeyExchange, CryptoError> {
+            DEFAULT_PROVIDER.key_exchange(algorithm)
+        }
+
+        fn hash(
+            &self,
+            algorithm: &KeyExchangeAlgorithm<'_>,
+        ) -> Result<&'static dyn Hash, CryptoError> {
+            DEFAULT_PROVIDER.hash(algorithm)
+        }
+
+        fn supported_algorithms(&self) -> SupportedAlgorithms {
+            DEFAULT_PROVIDER.supported_algorithms()
+        }
+
+        fn secure_random(&self) -> &'static dyn SecureRandom {
+            DEFAULT_PROVIDER.secure_random()
+        }
+    }
+
+    impl VerifyingKey for PanicOnVerify {
+        fn verify(&self, _: &[u8], _: &[u8]) -> Result<(), CryptoError> {
+            panic!("signature verification failed unexpectedly");
+        }
+    }
+
+    const USER: &str = "oxish";
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDX+GNCeikghR3A2bLB0KmlovqxdC+BUHAfYhYGcUJxA";
 }
