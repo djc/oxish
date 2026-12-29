@@ -47,6 +47,7 @@ mod authentication;
 pub use authentication::{AuthError, User, UserStore, Username};
 mod session;
 pub use session::Session;
+mod penalty;
 mod server;
 pub use server::{Config, RootPolicy, Server};
 #[cfg(unix)]

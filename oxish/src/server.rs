@@ -1,7 +1,7 @@
 use core::{mem, net::SocketAddr, time::Duration};
 #[cfg(coverage)]
 use std::env;
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 use anyhow::Context as _;
 use proto::{HostKeys, ReadState, WriteState, crypto::CryptoProvider};
@@ -18,6 +18,7 @@ use crate::Session;
 use crate::{
     Connection, Error, SessionState, SideState,
     authentication::{Authenticated, UserStore, authenticate},
+    penalty::Penalties,
     platform::{is_resource_exhaustion, spawn},
 };
 
@@ -28,6 +29,7 @@ pub struct Server {
     pub(crate) session: PathBuf,
     pub(crate) store: Box<dyn UserStore>,
     pub(crate) authenticating: Semaphore,
+    penalties: Penalties,
     config: Config,
 }
 
@@ -45,6 +47,7 @@ impl Server {
             session,
             store,
             authenticating: Semaphore::new(32),
+            penalties: Penalties::default(),
             config: Config::default(),
         })
     }
@@ -61,6 +64,12 @@ impl Server {
     /// If [`Config::spawn`] is `true` (the default), the server will spawn a child process to
     /// serve the connected client after authentication. When [`Config::spawn`] is `false`,
     /// the session will continue running in the server process.
+    ///
+    /// Connections from source addresses that recently failed to authenticate are refused for a
+    /// while, similar to OpenSSH's `PerSourcePenalties`. Penalties are applied to connections that
+    /// end before authentication completes: for failed authentication attempts, attempts for an
+    /// invalid user, timing out, disconnecting without attempting authentication, or crashing the
+    /// server.
     ///
     /// This function never returns: failures to accept a connection are logged and skipped.
     pub async fn run(self: &Arc<Self>, listener: TcpListener) -> anyhow::Result<()> {
@@ -96,6 +105,11 @@ impl Server {
 
     #[instrument(name = "handshake", skip(self, stream, addr), fields(addr = %addr))]
     pub(crate) async fn accept(&self, stream: TcpStream, addr: SocketAddr) -> anyhow::Result<()> {
+        if let Err(penalty) = self.penalties.check(addr.ip(), Instant::now()) {
+            debug!(%addr, %penalty, "refusing connection from penalized source");
+            return Err(anyhow::anyhow!("source address penalized ({penalty})"));
+        }
+
         let authenticating = match self.authenticating.try_acquire() {
             Ok(permit) => permit,
             Err(TryAcquireError::NoPermits) => {
@@ -108,6 +122,7 @@ impl Server {
             }
         };
 
+        let mut penalty = self.penalties.pending(addr.ip());
         let mut conn = Connection {
             stream,
             addr,
@@ -118,18 +133,23 @@ impl Server {
         let future = conn.exchange_keys(&self.host_keys, self.provider);
         let kx = match timeout(Duration::from_secs(30), future).await {
             Ok(result) => result.context("key exchange failed")?,
-            Err(_) => return Err(anyhow::anyhow!("key exchange timed out")),
+            Err(_) => {
+                penalty.timed_out();
+                return Err(anyhow::anyhow!("key exchange timed out"));
+            }
         };
 
         let Authenticated { user, options } = authenticate(
             &kx.session_id,
             &mut conn,
+            &mut penalty,
             &*self.store,
             self.config.root_policy,
             self.provider,
         )
         .await
         .context("authentication failed")?;
+        penalty.cancel();
         drop(authenticating);
 
         #[cfg(debug_assertions)]
