@@ -500,7 +500,11 @@ impl ChannelState {
     }
 
     /// Send the exit status of the channel's process to the client
-    fn send_exit_status(&self, status: u32, write: &mut WriteState) -> Result<(), ProtoError> {
+    pub(crate) fn send_exit_status(
+        &self,
+        status: u32,
+        write: &mut WriteState,
+    ) -> Result<(), ProtoError> {
         write.encode(&ChannelRequest {
             recipient_channel: self.remote_id,
             r#type: ChannelRequestType::ExitStatus(status),
@@ -548,14 +552,9 @@ impl Exiting {
         state: &mut ChannelState,
         write: &mut WriteState,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<(), ProtoError>> {
-        match self.process.poll_wait(cx) {
-            Poll::Ready(Ok(status)) => {
-                if let Some(status) = status.code() {
-                    state.send_exit_status(status as u32, write)?;
-                }
-            }
-            Poll::Ready(Err(error)) => warn!(%error, "error waiting for shell to exit"),
+    ) -> Poll<Result<(), Error>> {
+        Poll::Ready(match self.process.poll_exit(state, write, cx) {
+            Poll::Ready(result) => result,
             // A killed shell has no exit code to forward, so close the channel
             // right away. Tokio reaps the killed process in the background once
             // the `Process` is dropped.
@@ -566,10 +565,9 @@ impl Exiting {
                     "shell did not exit after PTY EOF; killing"
                 );
                 self.process.start_kill();
+                Ok(())
             }
-        };
-
-        Poll::Ready(Ok(()))
+        })
     }
 }
 
