@@ -53,7 +53,7 @@ impl Channels {
     /// Handle an incoming channel message, encoding any replies into `write`
     ///
     /// The `banner` (if any) is sent as channel data after a successful channel request.
-    pub(crate) async fn handle(
+    pub(crate) fn handle(
         &mut self,
         message: IncomingChannelMessage<'_>,
         write: &mut WriteState,
