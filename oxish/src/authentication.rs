@@ -17,15 +17,13 @@ use tokio::{
 };
 use tracing::{debug, error, info, instrument, warn};
 
-use crate::{Connection, Error, Reader, RootPolicy};
+use crate::{Connection, Error, Reader, RootPolicy, Server};
 
-#[instrument(name = "authentication", skip(session_id, conn, store, provider), fields(addr = %conn.addr))]
+#[instrument(name = "authentication", skip(session_id, conn, server), fields(addr = %conn.addr))]
 pub(crate) async fn authenticate<T: AsyncRead + AsyncWrite + Unpin>(
     session_id: &Digest,
     conn: &mut Connection<T>,
-    store: &dyn UserStore,
-    root_policy: RootPolicy,
-    provider: &dyn CryptoProvider,
+    server: &Server,
 ) -> anyhow::Result<Authenticated> {
     let mut state = AuthenticationState::default();
     let future = async {
@@ -34,14 +32,7 @@ pub(crate) async fn authenticate<T: AsyncRead + AsyncWrite + Unpin>(
                 .receive()
                 .await?;
             let handled = state
-                .handle(
-                    packet,
-                    session_id,
-                    &mut conn.write,
-                    store,
-                    root_policy,
-                    provider,
-                )
+                .handle(packet, session_id, &mut conn.write, server)
                 .await;
 
             match (handled, conn.flush().await) {
@@ -111,9 +102,7 @@ impl AuthenticationState {
         packet: IncomingPacket<'_>,
         session_id: &Digest,
         write: &mut WriteState,
-        store: &dyn UserStore,
-        root_policy: RootPolicy,
-        provider: &dyn CryptoProvider,
+        server: &Server,
     ) -> Result<Self, Error> {
         match (self, packet.message_type) {
             (state, MessageType::Ignore | MessageType::Debug) => Ok(state),
@@ -183,14 +172,16 @@ impl AuthenticationState {
                             return Ok(Self::AwaitAuthRequest { cached, attempts });
                         };
 
-                        cached.insert(match store.lookup(name.clone(), root_policy) {
-                            Some(user) => {
-                                let keys = store.keys(&user, provider);
-                                CachedUser { data: user, keys }
-                            }
-                            // To signature be still checked against `fake_key()` below
-                            None => CachedUser::fake(name),
-                        })
+                        cached.insert(
+                            match server.store.lookup(name.clone(), server.config.root_policy) {
+                                Some(user) => {
+                                    let keys = server.store.keys(&user, server.provider);
+                                    CachedUser { data: user, keys }
+                                }
+                                // To signature be still checked against `fake_key()` below
+                                None => CachedUser::fake(name),
+                            },
+                        )
                     }
                 };
 
@@ -203,7 +194,7 @@ impl AuthenticationState {
                     // Signature, no authorized key => verify signature against fake key
                     (Some(sig), None) => (
                         sig,
-                        match fake_key(&public_key.algorithm, provider) {
+                        match fake_key(&public_key.algorithm, server.provider) {
                             Ok(key) => key,
                             Err(_) => {
                                 warn!(algorithm = ?public_key.algorithm, "unsupported public key algorithm");

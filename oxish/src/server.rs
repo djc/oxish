@@ -28,7 +28,7 @@ pub struct Server {
     pub(crate) session: PathBuf,
     pub(crate) store: Box<dyn UserStore>,
     pub(crate) authenticating: Semaphore,
-    config: Config,
+    pub(crate) config: Config,
 }
 
 impl Server {
@@ -121,15 +121,9 @@ impl Server {
             Err(_) => return Err(anyhow::anyhow!("key exchange timed out")),
         };
 
-        let Authenticated { user, options } = authenticate(
-            &kx.session_id,
-            &mut conn,
-            &*self.store,
-            self.config.root_policy,
-            self.provider,
-        )
-        .await
-        .context("authentication failed")?;
+        let Authenticated { user, options } = authenticate(&kx.session_id, &mut conn, self)
+            .await
+            .context("authentication failed")?;
         drop(authenticating);
 
         #[cfg(debug_assertions)]
