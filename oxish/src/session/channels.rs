@@ -66,10 +66,7 @@ impl Channels {
             IncomingChannelMessage::Request(request) => {
                 self.request(request, write, banner, options)
             }
-            IncomingChannelMessage::Data(data) => match self.data(&data, write)? {
-                Some((process, data)) => Ok(process.write(data).await?),
-                None => Ok(()),
-            },
+            IncomingChannelMessage::Data(data) => Ok(self.data(&data)?),
             IncomingChannelMessage::WindowAdjust(adjust) => Ok(self.adjust_window(&adjust)?),
             IncomingChannelMessage::Eof(eof) => Ok(self.eof(&eof)?),
             IncomingChannelMessage::Close(close) => self.close(&close, write),
@@ -264,11 +261,7 @@ impl Channels {
         Ok(())
     }
 
-    fn data<'m, 's>(
-        &'s mut self,
-        data: &'m ChannelData<'m>,
-        write: &mut WriteState,
-    ) -> Result<Option<(&'s mut Process, &'m [u8])>, ProtoError> {
+    fn data(&mut self, data: &ChannelData<'_>) -> Result<(), ProtoError> {
         let Some(channel) = self.channels.get_mut(&data.recipient_channel) else {
             return Err(ProtoError::InvalidPacket(
                 "channel data for unknown channel ID",
@@ -288,12 +281,12 @@ impl Channels {
             }
         }
 
-        channel.state.adjust_window(write)?;
         debug!(len = %data.data.len(), "received channel data");
-        Ok(match &mut channel.process {
-            Some(process) => Some((process, &data.data)),
-            None => None,
-        })
+        if let Some(process) = &mut channel.process {
+            process.queue_input(&data.data);
+        }
+
+        Ok(())
     }
 
     fn eof(&mut self, eof: &ChannelEof) -> Result<(), ProtoError> {
@@ -458,19 +451,30 @@ impl ChannelState {
         })
     }
 
-    /// Adjust the receive window once more than half of it has been used up
-    fn adjust_window(&mut self, write: &mut WriteState) -> Result<(), ProtoError> {
-        let bytes_to_add = INITIAL_WINDOW_SIZE.saturating_sub(self.receive_window);
+    /// Adjust the receive window once at least half of it has been used up
+    ///
+    /// The `queued` bytes that the process has yet to consume remain excluded from the window, so
+    /// that the client cannot make us buffer more than [`INITIAL_WINDOW_SIZE`].
+    ///
+    /// Yields `Ready` if a message has been encoded into `write`.
+    pub(crate) fn adjust_window(
+        &mut self,
+        queued: usize,
+        write: &mut WriteState,
+    ) -> Poll<Result<(), ProtoError>> {
+        let bytes_to_add = INITIAL_WINDOW_SIZE
+            .saturating_sub(self.receive_window)
+            .saturating_sub(queued as u32);
         if bytes_to_add <= INITIAL_WINDOW_SIZE / 2 {
-            return Ok(());
+            return Poll::Pending;
         }
 
         debug!(channel_id = %self.local_id, "receive window low; sending window adjust");
         self.receive_window += bytes_to_add;
-        write.encode(&ChannelWindowAdjust {
+        Poll::Ready(write.encode(&ChannelWindowAdjust {
             recipient_channel: self.remote_id,
             bytes_to_add,
-        })
+        }))
     }
 
     /// Close our side of the channel, which must happen at most once

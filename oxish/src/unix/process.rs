@@ -20,7 +20,7 @@ use proto::{
 };
 use rustix::{
     fs::OFlags,
-    io::{read, write},
+    io::read,
     process::{ioctl_tiocsctty, setsid},
     pty::{self, OpenptFlags},
     stdio::{dup2_stderr, dup2_stdin, dup2_stdout},
@@ -35,12 +35,17 @@ use tokio::{
     time::{self, Sleep},
 };
 use tracing::{debug, warn};
+use zeroize::Zeroizing;
 
 use crate::{Error, session::ChannelState};
 
 pub(crate) struct Process {
     io: Io,
     child: Child,
+    /// Data from the client that has not been written to the process yet
+    ///
+    /// Bounded by the channel's receive window, which is only reopened as this drains.
+    input: Zeroizing<Vec<u8>>,
     /// When to kill the process if it has not exited by then
     ///
     /// Set once the process has closed its output, after which its I/O is no longer used.
@@ -112,6 +117,7 @@ impl Process {
             // so it stays open until dropped; we never swap it out via `get_mut()`.
             io: Io::Pty(unsafe { AsyncFd::register(controller)? }),
             child,
+            input: Zeroizing::default(),
             deadline: None,
         })
     }
@@ -135,42 +141,7 @@ impl Process {
         Ok(())
     }
 
-    /// Write data to the process's input
-    ///
-    /// `data` is dropped if the process has already closed the PTY.
-    pub(crate) async fn write(&self, data: &[u8]) -> io::Result<()> {
-        if self.deadline.is_some() {
-            return Ok(());
-        }
-
-        let Io::Pty(pty) = &self.io;
-        let mut rest = data;
-        while !rest.is_empty() {
-            let mut guard = pty.writable().await?;
-            let closed = guard.ready().is_write_closed();
-            let result = guard.try_io(|inner| {
-                write(inner.get_ref(), rest)
-                    .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))
-            });
-
-            match result {
-                Ok(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(Ok(written)) => rest = &rest[written..],
-                // The process has closed the PTY, so nothing will read the remaining input.
-                // `poll_output()` takes care of forwarding any remaining output and the EOF.
-                Ok(Err(e)) if e.raw_os_error() == Some(libc::EIO) => break,
-                Ok(Err(error)) => return Err(error),
-                // On Linux, writes to a closed PTY can fail with `EAGAIN` instead. Tokio never
-                // clears the closed state, so trying again would spin.
-                Err(_would_block) if closed => break,
-                Err(_would_block) => continue,
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Drive the process forward, forwarding its output and exit status to the client
+    /// Drive the process forward, forwarding its input, output and exit status
     ///
     /// Yields `Continue` if messages have been encoded into `write`, or `Break` once the process
     /// is done. In the latter case, the caller should drop the `Process` and close the channel.
@@ -180,27 +151,74 @@ impl Process {
         write: &mut WriteState,
         cx: &mut Context<'_>,
     ) -> Poll<Result<ControlFlow<()>, Error>> {
-        Poll::Ready(Ok(match self.deadline.is_some() {
-            true => {
-                ready!(self.poll_exit(state, write, cx))?;
-                ControlFlow::Break(())
+        if self.deadline.is_some() {
+            ready!(self.poll_exit(state, write, cx))?;
+            return Poll::Ready(Ok(ControlFlow::Break(())));
+        }
+
+        // Always poll both directions, so that neither can hold up the other
+        let input = self.poll_input(state, write, cx)?;
+        let output = self.poll_output(state, write, cx)?;
+        match input.is_ready() || output.is_ready() {
+            true => Poll::Ready(Ok(ControlFlow::Continue(()))),
+            false => Poll::Pending,
+        }
+    }
+
+    /// Write queued input to the process, reopening the channel's receive window as it drains
+    ///
+    /// Yields `Ready` if a window adjustment has been encoded into `write`.
+    fn poll_input(
+        &mut self,
+        channel: &mut ChannelState,
+        write: &mut WriteState,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Error>> {
+        let Io::Pty(pty) = &mut self.io;
+        let mut written = 0;
+        while written < self.input.len() {
+            let mut guard = match pty.poll_write_ready_mut(cx) {
+                Poll::Ready(result) => result?,
+                Poll::Pending => break,
+            };
+
+            let closed = guard.ready().is_write_closed();
+            let result = guard.try_io(|inner| {
+                rustix::io::write(inner.get_ref(), &self.input[written..])
+                    .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))
+            });
+
+            match result {
+                Ok(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero).into()));
+                }
+                Ok(Ok(len)) => written += len,
+                // The process has closed the PTY, so nothing will read the remaining input.
+                // `poll_output()` takes care of forwarding any remaining output and the EOF.
+                Ok(Err(e)) if e.raw_os_error() == Some(libc::EIO) => written = self.input.len(),
+                Ok(Err(error)) => return Poll::Ready(Err(error.into())),
+                // On Linux, writes to a closed PTY can fail with `EAGAIN` instead. Tokio never
+                // clears the closed state, so trying again would spin.
+                Err(_would_block) if closed => written = self.input.len(),
+                Err(_would_block) => continue,
             }
-            false => {
-                ready!(self.poll_output(state, write, cx))?;
-                ControlFlow::Continue(())
-            }
-        }))
+        }
+
+        self.input.drain(..written);
+        channel
+            .adjust_window(self.input.len(), write)
+            .map_err(Error::from)
     }
 
     /// Forward output from the process to the client, as far as the channel's send window allows
     fn poll_output(
         &mut self,
-        state: &mut ChannelState,
+        channel: &mut ChannelState,
         write: &mut WriteState,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Error>> {
         let mut buf = [0u8; 4096];
-        let writable = match state.send_limit() {
+        let writable = match channel.send_limit() {
             0 => return Poll::Pending,
             limit if limit < buf.len() => &mut buf[..limit],
             _ => &mut buf,
@@ -214,11 +232,11 @@ impl Process {
             // is killed.
             Ok(0) => {
                 self.deadline = Some(Box::pin(time::sleep(EXIT_GRACE_PERIOD)));
-                state.send_eof(write)?;
+                channel.send_eof(write)?;
                 Poll::Ready(Ok(()))
             }
             Ok(n) => {
-                state.send_data(&buf[..n], write)?;
+                channel.send_data(&buf[..n], write)?;
                 Poll::Ready(Ok(()))
             }
             Err(error) => {
@@ -282,6 +300,15 @@ impl Process {
         }
 
         Poll::Ready(Ok(()))
+    }
+
+    /// Queue data for the process's input, to be written by [`Self::poll()`]
+    ///
+    /// `data` is dropped if the process has already closed its output.
+    pub(crate) fn queue_input(&mut self, data: &[u8]) {
+        if self.deadline.is_none() {
+            self.input.extend_from_slice(data);
+        }
     }
 
     /// Send `SIGKILL` to the shell process
