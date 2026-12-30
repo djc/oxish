@@ -8,8 +8,6 @@ use core::{
 use std::{
     borrow::Cow,
     collections::{BTreeMap, btree_map::Entry},
-    io,
-    process::ExitStatus,
 };
 
 use proto::{
@@ -375,8 +373,8 @@ impl Channel {
             ProcessState::Running(process) => process,
             ProcessState::Closed => return Poll::Pending,
             ProcessState::Exiting(exiting) => {
-                match ready!(exiting.poll_wait(cx)) {
-                    Some(Ok(status)) => {
+                match exiting.process.poll_wait(cx) {
+                    Poll::Ready(Ok(status)) => {
                         if let Some(status) = status.code() {
                             write.encode(&ChannelRequest {
                                 recipient_channel: self.remote_id,
@@ -385,11 +383,12 @@ impl Channel {
                             })?;
                         }
                     }
-                    Some(Err(error)) => warn!(%error, "error waiting for shell to exit"),
+                    Poll::Ready(Err(error)) => warn!(%error, "error waiting for shell to exit"),
                     // A killed shell has no exit code to forward, so close the channel
                     // right away. Tokio reaps the killed process in the background once
                     // the `Process` is dropped.
-                    None => {
+                    Poll::Pending => {
+                        ready!(exiting.deadline.as_mut().poll(cx));
                         warn!(
                             channel = local_id,
                             "shell did not exit after PTY EOF; killing"
@@ -545,15 +544,6 @@ impl Exiting {
             process,
             deadline: Box::pin(time::sleep(EXIT_GRACE_PERIOD)),
         }
-    }
-
-    /// Check if the shell has exited, yielding `None` if the deadline passes first
-    fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<ExitStatus>>> {
-        if let Poll::Ready(result) = self.process.poll_wait(cx) {
-            return Poll::Ready(Some(result));
-        }
-
-        self.deadline.as_mut().poll(cx).map(|()| None)
     }
 }
 
