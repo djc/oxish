@@ -1,5 +1,6 @@
 use core::{
     future::Future,
+    ops::ControlFlow,
     task::{Context, Poll},
 };
 use std::{
@@ -12,7 +13,10 @@ use std::{
 };
 
 use bitflags::Flags;
-use proto::channels::{Mode, PtyReq, WindowChange};
+use proto::{
+    WriteState,
+    channels::{Mode, PtyReq, WindowChange},
+};
 use rustix::{
     fs::OFlags,
     io::{read, write},
@@ -29,6 +33,8 @@ use tokio::{
     process::{Child, Command},
 };
 use tracing::{debug, warn};
+
+use crate::{Error, session::ChannelState};
 
 pub(crate) struct Process {
     io: Io,
@@ -140,12 +146,42 @@ impl Process {
         Ok(())
     }
 
-    /// Read output from the process
-    pub(crate) fn poll_read(
+    /// Forward output from the process to the client, as far as the channel's send window allows
+    ///
+    /// Yields `Ready` once messages have been encoded into `write`, with `Break` if the process
+    /// has closed its output. Must not be called again after that.
+    pub(crate) fn poll_output(
         &mut self,
-        buf: &mut [u8],
+        state: &mut ChannelState,
+        write: &mut WriteState,
         cx: &mut Context<'_>,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<Result<ControlFlow<()>, Error>> {
+        let mut buf = [0u8; 4096];
+        let writable = match state.send_limit() {
+            0 => return Poll::Pending,
+            limit if limit < buf.len() => &mut buf[..limit],
+            _ => &mut buf,
+        };
+
+        match ready!(self.poll_read(writable, cx)) {
+            Ok(0) => {
+                state.send_eof(write)?;
+                Poll::Ready(Ok(ControlFlow::Break(())))
+            }
+            Ok(n) => {
+                state.send_data(&buf[..n], write)?;
+                Poll::Ready(Ok(ControlFlow::Continue(())))
+            }
+            Err(error) => {
+                self.start_kill();
+                warn!(%error, "error reading from process");
+                Poll::Ready(Err(error.into()))
+            }
+        }
+    }
+
+    /// Read output from the process
+    fn poll_read(&mut self, buf: &mut [u8], cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let Io::Pty(pty) = &mut self.io;
         loop {
             let mut guard = match ready!(pty.poll_read_ready_mut(cx)) {
