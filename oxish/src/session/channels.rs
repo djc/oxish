@@ -375,12 +375,17 @@ impl Channel {
             ProcessState::Running(process) => process,
             ProcessState::Closed => return Poll::Pending,
             ProcessState::Exiting(exiting) => {
-                let status = match ready!(exiting.poll_wait(cx)) {
-                    Some(Ok(status)) => status.code().map(|code| code as u32),
-                    Some(Err(error)) => {
-                        warn!(%error, "error waiting for shell to exit");
-                        None
+                match ready!(exiting.poll_wait(cx)) {
+                    Some(Ok(status)) => {
+                        if let Some(status) = status.code() {
+                            write.encode(&ChannelRequest {
+                                recipient_channel: self.remote_id,
+                                r#type: ChannelRequestType::ExitStatus(status as u32),
+                                want_reply: false,
+                            })?;
+                        }
                     }
+                    Some(Err(error)) => warn!(%error, "error waiting for shell to exit"),
                     // A killed shell has no exit code to forward, so close the channel
                     // right away. Tokio reaps the killed process in the background once
                     // the `Process` is dropped.
@@ -390,20 +395,11 @@ impl Channel {
                             "shell did not exit after PTY EOF; killing"
                         );
                         exiting.process.start_kill();
-                        None
                     }
                 };
 
                 self.process = Some(ProcessState::Closed);
                 debug_assert!(!self.close_sent);
-                if let Some(status) = status {
-                    write.encode(&ChannelRequest {
-                        recipient_channel: self.remote_id,
-                        r#type: ChannelRequestType::ExitStatus(status),
-                        want_reply: false,
-                    })?;
-                }
-
                 self.close_sent = true;
                 write.encode(&ChannelClose {
                     recipient_channel: self.remote_id,
