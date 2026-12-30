@@ -207,9 +207,7 @@ impl Channels {
                 channel.start_process(Some(command), &pty_req, write)?;
             }
             ChannelRequestType::WindowChange(window_change) => match &channel.process {
-                Some(ProcessState::Running(process) | ProcessState::Exiting(process)) => {
-                    process.resize(&window_change)?
-                }
+                Some(process) => process.resize(&window_change)?,
                 None => warn!("window-change request without running terminal"),
             },
             // Should be sent by the server only, ignore when received from clients
@@ -302,9 +300,7 @@ impl Channels {
 
         debug!(len = %data.data.len(), "received channel data");
         Ok(match &mut channel.process {
-            Some(ProcessState::Running(process) | ProcessState::Exiting(process)) => {
-                Some((process, &data.data))
-            }
+            Some(process) => Some((process, &data.data)),
             None => None,
         })
     }
@@ -335,7 +331,7 @@ impl Channels {
         // any) and drop the channel. Tokio reaps the killed process in the background once the
         // `Process` is dropped.
         match &mut channel.process {
-            Some(ProcessState::Running(process) | ProcessState::Exiting(process)) => {
+            Some(process) => {
                 debug!(channel_id = %close.recipient_channel, "received channel close from client; killing shell");
                 process.start_kill();
             }
@@ -354,7 +350,7 @@ struct Channel {
     env: Vec<(String, String)>,
     pty: Option<PtyReq<'static>>,
     /// The running process, if any; dropped once it has exited
-    process: Option<ProcessState>,
+    process: Option<Process>,
 }
 
 impl Channel {
@@ -362,26 +358,15 @@ impl Channel {
     ///
     /// Yields `Ready` as soon as messages have been encoded into `write`.
     fn poll(&mut self, write: &mut WriteState, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        let Some(state) = &mut self.process else {
+        let Some(process) = &mut self.process else {
             return Poll::Pending;
         };
 
-        let process = match state {
-            ProcessState::Running(process) => process,
-            ProcessState::Exiting(process) => {
-                ready!(process.poll_exit(&mut self.state, write, cx))?;
-                self.process = None;
-                self.state.send_close(write)?;
-                return Poll::Ready(Ok(()));
-            }
-        };
-
-        match ready!(process.poll_output(&mut self.state, write, cx))? {
+        match ready!(process.poll(&mut self.state, write, cx))? {
             ControlFlow::Continue(()) => {}
             ControlFlow::Break(()) => {
-                if let Some(ProcessState::Running(process)) = self.process.take() {
-                    self.process = Some(ProcessState::Exiting(process));
-                }
+                self.process = None;
+                self.state.send_close(write)?;
             }
         }
 
@@ -406,9 +391,7 @@ impl Channel {
         pty_req: &PtyReq<'_>,
         write: &mut WriteState,
     ) -> Result<(), Error> {
-        self.process = Some(ProcessState::Running(Process::spawn(
-            command, pty_req, &self.env,
-        )?));
+        self.process = Some(Process::spawn(command, pty_req, &self.env)?);
 
         self.state.receive_window = INITIAL_WINDOW_SIZE;
         write.encode(&ChannelWindowAdjust {
@@ -519,12 +502,6 @@ impl ChannelState {
     pub(crate) fn send_limit(&self) -> usize {
         Ord::min(self.maximum_packet_size, self.send_window) as usize
     }
-}
-
-enum ProcessState {
-    Running(Process),
-    /// Waiting to reap the process after it closed its output
-    Exiting(Process),
 }
 
 #[derive(Debug)]

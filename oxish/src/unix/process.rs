@@ -163,16 +163,35 @@ impl Process {
         Ok(())
     }
 
-    /// Forward output from the process to the client, as far as the channel's send window allows
+    /// Drive the process forward, forwarding its output and exit status to the client
     ///
-    /// Yields `Ready` once messages have been encoded into `write`, with `Break` if the process
-    /// has closed its output. Must not be called again after that.
-    pub(crate) fn poll_output(
+    /// Yields `Continue` if messages have been encoded into `write`, or `Break` once the process
+    /// is done. In the latter case, the caller should drop the `Process` and close the channel.
+    pub(crate) fn poll(
         &mut self,
         state: &mut ChannelState,
         write: &mut WriteState,
         cx: &mut Context<'_>,
     ) -> Poll<Result<ControlFlow<()>, Error>> {
+        Poll::Ready(Ok(match self.deadline.is_some() {
+            true => {
+                ready!(self.poll_exit(state, write, cx))?;
+                ControlFlow::Break(())
+            }
+            false => {
+                ready!(self.poll_output(state, write, cx))?;
+                ControlFlow::Continue(())
+            }
+        }))
+    }
+
+    /// Forward output from the process to the client, as far as the channel's send window allows
+    fn poll_output(
+        &mut self,
+        state: &mut ChannelState,
+        write: &mut WriteState,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Error>> {
         let mut buf = [0u8; 4096];
         let writable = match state.send_limit() {
             0 => return Poll::Pending,
@@ -189,11 +208,11 @@ impl Process {
             Ok(0) => {
                 self.deadline = Some(Box::pin(time::sleep(EXIT_GRACE_PERIOD)));
                 state.send_eof(write)?;
-                Poll::Ready(Ok(ControlFlow::Break(())))
+                Poll::Ready(Ok(()))
             }
             Ok(n) => {
                 state.send_data(&buf[..n], write)?;
-                Poll::Ready(Ok(ControlFlow::Continue(())))
+                Poll::Ready(Ok(()))
             }
             Err(error) => {
                 self.start_kill();
@@ -226,7 +245,7 @@ impl Process {
     }
 
     /// Wait for the process to exit and send its exit status, killing it after the deadline
-    pub(crate) fn poll_exit(
+    fn poll_exit(
         &mut self,
         state: &mut ChannelState,
         write: &mut WriteState,
