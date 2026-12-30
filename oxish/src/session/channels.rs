@@ -326,10 +326,7 @@ impl Channels {
 
         // Reply with our own close if we haven't sent one already.
         if !channel.state.close_sent {
-            channel.state.close_sent = true;
-            write.encode(&ChannelClose {
-                recipient_channel: channel.state.remote_id,
-            })?;
+            channel.state.send_close(write)?;
         }
 
         // The client is no longer listening for output or exit status, so kill the shell (if
@@ -397,9 +394,7 @@ impl Channel {
                     *state = ProcessState::Exiting(Exiting::new(process));
                 }
 
-                write.encode(&ChannelEof {
-                    recipient_channel: self.state.remote_id,
-                })?;
+                self.state.send_eof(write)?;
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(error)) => {
@@ -489,6 +484,31 @@ impl ChannelState {
         })
     }
 
+    /// Close our side of the channel, which must happen at most once
+    fn send_close(&mut self, write: &mut WriteState) -> Result<(), ProtoError> {
+        debug_assert!(!self.close_sent);
+        self.close_sent = true;
+        write.encode(&ChannelClose {
+            recipient_channel: self.remote_id,
+        })
+    }
+
+    /// Send the exit status of the channel's process to the client
+    fn send_exit_status(&self, status: u32, write: &mut WriteState) -> Result<(), ProtoError> {
+        write.encode(&ChannelRequest {
+            recipient_channel: self.remote_id,
+            r#type: ChannelRequestType::ExitStatus(status),
+            want_reply: false,
+        })
+    }
+
+    /// Tell the client that no more data will be sent on this channel
+    fn send_eof(&self, write: &mut WriteState) -> Result<(), ProtoError> {
+        write.encode(&ChannelEof {
+            recipient_channel: self.remote_id,
+        })
+    }
+
     /// Maximum amount of data that can be sent in a single packet right now
     ///
     /// Bounded by both the send window and the client's maximum packet size.
@@ -538,11 +558,7 @@ impl Exiting {
         match self.process.poll_wait(cx) {
             Poll::Ready(Ok(status)) => {
                 if let Some(status) = status.code() {
-                    write.encode(&ChannelRequest {
-                        recipient_channel: state.remote_id,
-                        r#type: ChannelRequestType::ExitStatus(status as u32),
-                        want_reply: false,
-                    })?;
+                    state.send_exit_status(status as u32, write)?;
                 }
             }
             Poll::Ready(Err(error)) => warn!(%error, "error waiting for shell to exit"),
@@ -559,12 +575,7 @@ impl Exiting {
             }
         };
 
-        debug_assert!(!state.close_sent);
-        state.close_sent = true;
-        write.encode(&ChannelClose {
-            recipient_channel: state.remote_id,
-        })?;
-
+        state.send_close(write)?;
         Poll::Ready(Ok(()))
     }
 }
