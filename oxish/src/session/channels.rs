@@ -1,5 +1,6 @@
 use core::{
     fmt,
+    ops::ControlFlow,
     pin::Pin,
     str,
     task::{Context, Poll, ready},
@@ -377,38 +378,21 @@ impl Channel {
             }
         };
 
-        let mut buf = [0u8; 4096];
-        let writable = match self.state.send_limit() {
-            0 => return Poll::Pending,
-            limit if limit < buf.len() => &mut buf[..limit],
-            _ => &mut buf,
-        };
-
-        match process.poll_read(writable, cx) {
+        match ready!(process.poll_output(&mut self.state, write, cx))? {
+            ControlFlow::Continue(()) => {}
             // The PTY can report EOF slightly before the shell becomes reapable, so
             // hold the channel open until the shell has been waited on; its exit
             // status must reach the client before the channel close. PTY EOF only
             // means all user fds were closed, not that the shell exited, so bound
             // the wait with a grace period after which the shell is killed.
-            Poll::Ready(Ok(0)) => {
+            ControlFlow::Break(()) => {
                 if let Some(ProcessState::Running(process)) = self.process.take() {
                     self.process = Some(ProcessState::Exiting(Exiting::new(process)));
                 }
-
-                self.state.send_eof(write)?;
-                Poll::Ready(Ok(()))
             }
-            Poll::Ready(Err(error)) => {
-                process.start_kill();
-                warn!(%error, "error reading from process");
-                Poll::Ready(Err(error.into()))
-            }
-            Poll::Ready(Ok(n)) => {
-                self.state.send_data(&buf[..n], write)?;
-                Poll::Ready(Ok(()))
-            }
-            Poll::Pending => Poll::Pending,
         }
+
+        Poll::Ready(Ok(()))
     }
 
     fn confirmation(&self) -> ChannelOpenConfirmation {
@@ -454,8 +438,9 @@ impl Channel {
     }
 }
 
+/// Protocol state for a channel, independent of the process attached to it
 #[derive(Debug)]
-struct ChannelState {
+pub(crate) struct ChannelState {
     local_id: u32,
     remote_id: u32,
     send_window: u32,
@@ -468,7 +453,11 @@ impl ChannelState {
     /// Send `data` to the client, consuming send window
     ///
     /// `data` is dropped if it exceeds [`Self::send_limit()`].
-    fn send_data(&mut self, data: &[u8], write: &mut WriteState) -> Result<(), ProtoError> {
+    pub(crate) fn send_data(
+        &mut self,
+        data: &[u8],
+        write: &mut WriteState,
+    ) -> Result<(), ProtoError> {
         if data.len() > self.send_limit() {
             debug!(
                 len = data.len(),
@@ -504,7 +493,7 @@ impl ChannelState {
     }
 
     /// Tell the client that no more data will be sent on this channel
-    fn send_eof(&self, write: &mut WriteState) -> Result<(), ProtoError> {
+    pub(crate) fn send_eof(&self, write: &mut WriteState) -> Result<(), ProtoError> {
         write.encode(&ChannelEof {
             recipient_channel: self.remote_id,
         })
@@ -513,7 +502,7 @@ impl ChannelState {
     /// Maximum amount of data that can be sent in a single packet right now
     ///
     /// Bounded by both the send window and the client's maximum packet size.
-    fn send_limit(&self) -> usize {
+    pub(crate) fn send_limit(&self) -> usize {
         Ord::min(self.maximum_packet_size, self.send_window) as usize
     }
 }

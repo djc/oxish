@@ -22,8 +22,8 @@ use crate::KeyExchangeOutput;
 use crate::{Connection, Error, Reader};
 
 mod channels;
-pub(crate) use channels::Channels;
 use channels::IncomingChannelMessage;
+pub(crate) use channels::{ChannelState, Channels};
 
 /// A single SSH session's state
 ///
