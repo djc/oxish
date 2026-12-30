@@ -123,11 +123,18 @@ impl Channels {
             return Err(ProtoError::InvalidPacket("channel request for unknown channel ID").into());
         };
 
+        // The client can send requests before it receives our close. Like OpenSSH, don't reply to
+        // these, because our close should be the last message we send for a channel.
+        if channel.state.close_sent {
+            debug!(channel_id = %request.recipient_channel, "ignoring channel request after close");
+            return Ok(());
+        }
+
         match request.r#type {
             ChannelRequestType::Shell | ChannelRequestType::Exec(_)
-                if channel.process.is_some() || channel.state.close_sent =>
+                if channel.process.is_some() =>
             {
-                warn!(channel_id = %request.recipient_channel, "refusing request for channel with running or exited shell");
+                warn!(channel_id = %request.recipient_channel, "refusing request for channel with running shell");
                 if request.want_reply {
                     write.encode(&channel.failure())?;
                 }
