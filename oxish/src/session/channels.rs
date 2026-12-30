@@ -100,15 +100,17 @@ impl Channels {
         };
 
         let channel = entry.insert(Channel {
-            local_id,
-            remote_id: open.sender_channel,
-            send_window: open.initial_window_size,
-            receive_window: 0,
-            maximum_packet_size: open.maximum_packet_size,
+            state: ChannelState {
+                local_id,
+                remote_id: open.sender_channel,
+                send_window: open.initial_window_size,
+                receive_window: 0,
+                maximum_packet_size: open.maximum_packet_size,
+                close_sent: false,
+            },
             env: Vec::new(),
             pty: None,
             process: None,
-            close_sent: false,
         });
 
         write.encode(&channel.confirmation())?;
@@ -253,11 +255,14 @@ impl Channels {
             ));
         };
 
-        if u32::MAX - channel.send_window < adjust.bytes_to_add {
+        if u32::MAX - channel.state.send_window < adjust.bytes_to_add {
             debug!(channel_id = %adjust.recipient_channel, "window adjust would overflow; capping");
         }
 
-        channel.send_window = channel.send_window.saturating_add(adjust.bytes_to_add);
+        channel.state.send_window = channel
+            .state
+            .send_window
+            .saturating_add(adjust.bytes_to_add);
         Ok(())
     }
 
@@ -272,8 +277,12 @@ impl Channels {
             ));
         };
 
-        match channel.receive_window.checked_sub(data.data.len() as u32) {
-            Some(window) => channel.receive_window = window,
+        match channel
+            .state
+            .receive_window
+            .checked_sub(data.data.len() as u32)
+        {
+            Some(window) => channel.state.receive_window = window,
             None => {
                 return Err(ProtoError::InvalidPacket(
                     "channel data exceeds receive window",
@@ -281,12 +290,12 @@ impl Channels {
             }
         }
 
-        if channel.receive_window < INITIAL_WINDOW_SIZE / 2 {
+        if channel.state.receive_window < INITIAL_WINDOW_SIZE / 2 {
             debug!(channel_id = %data.recipient_channel, "receive window low; sending window adjust");
-            let bytes_to_add = INITIAL_WINDOW_SIZE - channel.receive_window;
-            channel.receive_window = INITIAL_WINDOW_SIZE;
+            let bytes_to_add = INITIAL_WINDOW_SIZE - channel.state.receive_window;
+            channel.state.receive_window = INITIAL_WINDOW_SIZE;
             write.encode(&ChannelWindowAdjust {
-                recipient_channel: channel.remote_id,
+                recipient_channel: channel.state.remote_id,
                 bytes_to_add,
             })?;
         }
@@ -316,10 +325,10 @@ impl Channels {
         };
 
         // Reply with our own close if we haven't sent one already.
-        if !channel.close_sent {
-            channel.close_sent = true;
+        if !channel.state.close_sent {
+            channel.state.close_sent = true;
             write.encode(&ChannelClose {
-                recipient_channel: channel.remote_id,
+                recipient_channel: channel.state.remote_id,
             })?;
         }
 
@@ -345,15 +354,10 @@ impl Channels {
 
 #[derive(Debug)]
 struct Channel {
-    local_id: u32,
-    remote_id: u32,
-    send_window: u32,
-    receive_window: u32,
-    maximum_packet_size: u32,
+    state: ChannelState,
     env: Vec<(String, String)>,
     pty: Option<PtyReq<'static>>,
     process: Option<ProcessState>,
-    close_sent: bool,
 }
 
 impl Channel {
@@ -361,7 +365,6 @@ impl Channel {
     ///
     /// Yields `Ready` as soon as messages have been encoded into `write`.
     fn poll(&mut self, write: &mut WriteState, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        let limit = self.send_limit();
         let Some(state) = &mut self.process else {
             return Poll::Pending;
         };
@@ -374,7 +377,7 @@ impl Channel {
                     Poll::Ready(Ok(status)) => {
                         if let Some(status) = status.code() {
                             write.encode(&ChannelRequest {
-                                recipient_channel: self.remote_id,
+                                recipient_channel: self.state.remote_id,
                                 r#type: ChannelRequestType::ExitStatus(status as u32),
                                 want_reply: false,
                             })?;
@@ -387,7 +390,7 @@ impl Channel {
                     Poll::Pending => {
                         ready!(exiting.deadline.as_mut().poll(cx));
                         warn!(
-                            channel = self.local_id,
+                            channel = self.state.local_id,
                             "shell did not exit after PTY EOF; killing"
                         );
                         exiting.process.start_kill();
@@ -395,10 +398,10 @@ impl Channel {
                 };
 
                 self.process = Some(ProcessState::Closed);
-                debug_assert!(!self.close_sent);
-                self.close_sent = true;
+                debug_assert!(!self.state.close_sent);
+                self.state.close_sent = true;
                 write.encode(&ChannelClose {
-                    recipient_channel: self.remote_id,
+                    recipient_channel: self.state.remote_id,
                 })?;
 
                 return Poll::Ready(Ok(()));
@@ -406,9 +409,9 @@ impl Channel {
         };
 
         let mut buf = [0u8; 4096];
-        let writable = match limit {
+        let writable = match self.state.send_limit() {
             0 => return Poll::Pending,
-            _ if limit < buf.len() => &mut buf[..limit],
+            limit if limit < buf.len() => &mut buf[..limit],
             _ => &mut buf,
         };
 
@@ -424,7 +427,7 @@ impl Channel {
                 }
 
                 write.encode(&ChannelEof {
-                    recipient_channel: self.remote_id,
+                    recipient_channel: self.state.remote_id,
                 })?;
                 Poll::Ready(Ok(()))
             }
@@ -445,33 +448,26 @@ impl Channel {
     ///
     /// `data` is dropped if it exceeds [`Self::send_limit()`].
     fn send_data(&mut self, data: &[u8], write: &mut WriteState) -> Result<(), ProtoError> {
-        if data.len() > self.send_limit() {
+        if data.len() > self.state.send_limit() {
             debug!(
                 len = data.len(),
-                limit = self.send_limit(),
+                limit = self.state.send_limit(),
                 "dropping channel data that does not fit"
             );
             return Ok(());
         }
 
-        self.send_window -= data.len() as u32;
+        self.state.send_window -= data.len() as u32;
         write.encode(&ChannelData {
-            recipient_channel: self.remote_id,
+            recipient_channel: self.state.remote_id,
             data: Cow::Borrowed(data),
         })
     }
 
-    /// Maximum amount of data that can be sent in a single packet right now
-    ///
-    /// Bounded by both the send window and the client's maximum packet size.
-    fn send_limit(&self) -> usize {
-        Ord::min(self.maximum_packet_size, self.send_window) as usize
-    }
-
     fn confirmation(&self) -> ChannelOpenConfirmation {
         ChannelOpenConfirmation {
-            recipient_channel: self.remote_id,
-            sender_channel: self.local_id,
+            recipient_channel: self.state.remote_id,
+            sender_channel: self.state.local_id,
             initial_window_size: 0,
             maximum_packet_size: MAX_PACKET_LEN - 64, // Leave some room for packet overhead
         }
@@ -490,9 +486,9 @@ impl Channel {
             command, pty_req, &self.env,
         )?));
 
-        self.receive_window = INITIAL_WINDOW_SIZE;
+        self.state.receive_window = INITIAL_WINDOW_SIZE;
         write.encode(&ChannelWindowAdjust {
-            recipient_channel: self.remote_id,
+            recipient_channel: self.state.remote_id,
             bytes_to_add: INITIAL_WINDOW_SIZE,
         })?;
         Ok(())
@@ -500,14 +496,33 @@ impl Channel {
 
     fn success(&self) -> ChannelRequestSuccess {
         ChannelRequestSuccess {
-            recipient_channel: self.remote_id,
+            recipient_channel: self.state.remote_id,
         }
     }
 
     fn failure(&self) -> ChannelRequestFailure {
         ChannelRequestFailure {
-            recipient_channel: self.remote_id,
+            recipient_channel: self.state.remote_id,
         }
+    }
+}
+
+#[derive(Debug)]
+struct ChannelState {
+    local_id: u32,
+    remote_id: u32,
+    send_window: u32,
+    receive_window: u32,
+    maximum_packet_size: u32,
+    close_sent: bool,
+}
+
+impl ChannelState {
+    /// Maximum amount of data that can be sent in a single packet right now
+    ///
+    /// Bounded by both the send window and the client's maximum packet size.
+    fn send_limit(&self) -> usize {
+        Ord::min(self.maximum_packet_size, self.send_window) as usize
     }
 }
 
