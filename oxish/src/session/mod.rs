@@ -80,7 +80,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Session<T> {
             });
 
             if let Some(header) = future.await? {
-                if let ControlFlow::Break(()) = self.receive(header).await? {
+                if let ControlFlow::Break(()) = self.receive(header)? {
                     return Ok(());
                 }
             }
@@ -94,7 +94,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Session<T> {
     /// Transport-layer messages are handled here; channel messages are dispatched to
     /// [`Channels::handle()`]. Replies are encoded into the connection's write buffer, which
     /// the caller is expected to flush.
-    async fn receive(&mut self, header: PacketHeader) -> Result<ControlFlow<()>, Error> {
+    fn receive(&mut self, header: PacketHeader) -> Result<ControlFlow<()>, Error> {
         let packet = self.conn.read.decode(header)?;
         let kx = packet.message_type == MessageType::KeyExchangeInit || self.kx.in_progress();
         match packet.message_type {
@@ -147,14 +147,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Session<T> {
                     _ => None,
                 };
 
-                self.channels
-                    .handle(
-                        message,
-                        &mut self.conn.write,
-                        banner.as_deref(),
-                        &self.options,
-                    )
-                    .await?;
+                self.channels.handle(
+                    message,
+                    &mut self.conn.write,
+                    banner.as_deref(),
+                    &self.options,
+                )?;
             }
         }
 
