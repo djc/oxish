@@ -137,7 +137,7 @@ impl Process {
 
     /// Write data to the process's input
     ///
-    /// `data` is dropped if the process has already closed its output.
+    /// `data` is dropped if the process has already closed the PTY.
     pub(crate) async fn write(&self, data: &[u8]) -> io::Result<()> {
         if self.deadline.is_some() {
             return Ok(());
@@ -147,6 +147,7 @@ impl Process {
         let mut rest = data;
         while !rest.is_empty() {
             let mut guard = pty.writable().await?;
+            let closed = guard.ready().is_write_closed();
             let result = guard.try_io(|inner| {
                 write(inner.get_ref(), rest)
                     .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))
@@ -155,7 +156,13 @@ impl Process {
             match result {
                 Ok(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(Ok(written)) => rest = &rest[written..],
+                // The process has closed the PTY, so nothing will read the remaining input.
+                // `poll_output()` takes care of forwarding any remaining output and the EOF.
+                Ok(Err(e)) if e.raw_os_error() == Some(libc::EIO) => break,
                 Ok(Err(error)) => return Err(error),
+                // On Linux, writes to a closed PTY can fail with `EAGAIN` instead. Tokio never
+                // clears the closed state, so trying again would spin.
+                Err(_would_block) if closed => break,
                 Err(_would_block) => continue,
             }
         }
