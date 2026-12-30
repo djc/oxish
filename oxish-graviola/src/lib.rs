@@ -496,7 +496,7 @@ struct Sha256;
 
 impl Hash for Sha256 {
     fn start(&self) -> Box<dyn HashContext> {
-        Box::new(Sha256Context(GSha256::new()))
+        Box::new(Context::<GSha256>(GSha256::new()))
     }
 
     fn output_len(&self) -> usize {
@@ -504,9 +504,9 @@ impl Hash for Sha256 {
     }
 }
 
-struct Sha256Context(<GSha256 as GHash>::Context);
+struct Context<H: GHash>(H::Context);
 
-impl HashContext for Sha256Context {
+impl<H: GHash<Context: Send + Sync> + 'static> HashContext for Context<H> {
     fn update(&mut self, data: &[u8]) {
         self.0.update(data);
     }
