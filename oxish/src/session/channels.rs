@@ -350,7 +350,6 @@ impl Channels {
     }
 }
 
-#[derive(Debug)]
 struct Channel {
     state: ChannelState,
     env: Vec<(String, String)>,
@@ -438,6 +437,23 @@ impl Channel {
     }
 }
 
+impl fmt::Debug for Channel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            state,
+            process: _,
+            env,
+            pty,
+        } = self;
+
+        f.debug_struct("Channel")
+            .field("state", state)
+            .field("env", env)
+            .field("pty", pty)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Protocol state for a channel, independent of the process attached to it
 #[derive(Debug)]
 pub(crate) struct ChannelState {
@@ -513,15 +529,6 @@ enum ProcessState {
     Exiting(Exiting),
 }
 
-impl fmt::Debug for ProcessState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Running(_) => f.debug_tuple("Running").field(&"...").finish(),
-            Self::Exiting(exiting) => f.debug_tuple("Exiting").field(exiting).finish(),
-        }
-    }
-}
-
 /// A shell that is expected to close before a deadline
 struct Exiting {
     process: Process,
@@ -563,14 +570,6 @@ impl Exiting {
         };
 
         Poll::Ready(Ok(()))
-    }
-}
-
-impl fmt::Debug for Exiting {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Exiting")
-            .field("deadline", &self.deadline.deadline())
-            .finish_non_exhaustive()
     }
 }
 
