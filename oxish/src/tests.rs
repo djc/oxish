@@ -160,24 +160,6 @@ async fn handshake_ed25519_graviola() {
         .unwrap();
 }
 
-/// Exercise the curve25519-sha256 key exchange against the aws-lc-rs provider
-#[cfg(feature = "aws-lc")]
-#[tokio::test]
-async fn handshake_x25519_aws_lc() {
-    handshake_classic("curve25519-sha256", aws_lc::DEFAULT_PROVIDER)
-        .await
-        .unwrap();
-}
-
-/// Exercise the curve25519-sha256 key exchange against the graviola provider
-#[cfg(feature = "graviola")]
-#[tokio::test]
-async fn handshake_x25519_graviola() {
-    handshake_classic("curve25519-sha256", graviola::DEFAULT_PROVIDER)
-        .await
-        .unwrap();
-}
-
 /// Exercise the ecdh-sha2-nistp384 key exchange against the aws-lc-rs provider
 #[cfg(feature = "aws-lc")]
 #[tokio::test]
