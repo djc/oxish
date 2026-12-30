@@ -1,7 +1,9 @@
 use core::{
     future::Future,
     ops::ControlFlow,
+    pin::Pin,
     task::{Context, Poll},
+    time::Duration,
 };
 use std::{
     collections::BTreeMap,
@@ -30,6 +32,7 @@ use rustix::{
 use tokio::{
     io::unix::AsyncFd,
     process::{Child, Command},
+    time::{self, Sleep},
 };
 use tracing::{debug, warn};
 
@@ -38,6 +41,10 @@ use crate::{Error, session::ChannelState};
 pub(crate) struct Process {
     io: Io,
     child: Child,
+    /// When to kill the process if it has not exited by then
+    ///
+    /// Set once the process has closed its output, after which its I/O is no longer used.
+    deadline: Option<Pin<Box<Sleep>>>,
 }
 
 impl Process {
@@ -105,11 +112,16 @@ impl Process {
             // so it stays open until dropped; we never swap it out via `get_mut()`.
             io: Io::Pty(unsafe { AsyncFd::register(controller)? }),
             child,
+            deadline: None,
         })
     }
 
     /// Resize the PTY window (in response to a window-change request)
     pub(crate) fn resize(&self, size: &WindowChange) -> io::Result<()> {
+        if self.deadline.is_some() {
+            return Ok(());
+        }
+
         let Io::Pty(pty) = &self.io;
         let winsize = Winsize {
             ws_col: size.cols as u16,
@@ -124,7 +136,13 @@ impl Process {
     }
 
     /// Write data to the process's input
+    ///
+    /// `data` is dropped if the process has already closed its output.
     pub(crate) async fn write(&self, data: &[u8]) -> io::Result<()> {
+        if self.deadline.is_some() {
+            return Ok(());
+        }
+
         let Io::Pty(pty) = &self.io;
         let mut rest = data;
         while !rest.is_empty() {
@@ -163,7 +181,13 @@ impl Process {
         };
 
         match ready!(self.poll_read(writable, cx)) {
+            // The PTY can report EOF slightly before the shell becomes reapable, so hold the
+            // channel open until the shell has been waited on; its exit status must reach the
+            // client before the channel close. PTY EOF only means all user fds were closed, not
+            // that the shell exited, so bound the wait with a grace period after which the shell
+            // is killed.
             Ok(0) => {
+                self.deadline = Some(Box::pin(time::sleep(EXIT_GRACE_PERIOD)));
                 state.send_eof(write)?;
                 Poll::Ready(Ok(ControlFlow::Break(())))
             }
@@ -201,7 +225,7 @@ impl Process {
         }
     }
 
-    /// Wait for the process to exit and send its exit status (if any) to the client
+    /// Wait for the process to exit and send its exit status, killing it after the deadline
     pub(crate) fn poll_exit(
         &mut self,
         state: &mut ChannelState,
@@ -209,13 +233,26 @@ impl Process {
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Error>> {
         let result = pin!(self.child.wait()).poll(cx);
-        match ready!(result) {
-            Ok(status) => {
+        match result {
+            Poll::Ready(Ok(status)) => {
                 if let Some(status) = status.code() {
                     state.send_exit_status(status as u32, write)?;
                 }
             }
-            Err(error) => warn!(%error, "error waiting for shell to exit"),
+            Poll::Ready(Err(error)) => warn!(%error, "error waiting for shell to exit"),
+            // A killed shell has no exit code to forward, so finish right away. Tokio
+            // reaps the killed process in the background once the `Process` is dropped.
+            Poll::Pending => {
+                if let Some(deadline) = &mut self.deadline {
+                    ready!(deadline.as_mut().poll(cx));
+                }
+
+                warn!(
+                    channel = state.local_id,
+                    "shell did not exit after PTY EOF; killing"
+                );
+                self.start_kill();
+            }
         }
 
         Poll::Ready(Ok(()))
@@ -388,3 +425,6 @@ fn set_flag<T: Flags>(flags: &mut T, flag: T, value: u32) {
         _ => flags.insert(flag),
     }
 }
+
+/// How long to wait for a shell to become reapable after its PTY reports EOF
+const EXIT_GRACE_PERIOD: Duration = Duration::from_secs(5);
