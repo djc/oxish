@@ -42,8 +42,8 @@ impl Channels {
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Error>> {
         let mut sent = false;
-        for (&local_id, channel) in self.channels.iter_mut() {
-            sent |= channel.poll(local_id, write, cx)?.is_ready();
+        for channel in self.channels.values_mut() {
+            sent |= channel.poll(write, cx)?.is_ready();
         }
 
         match sent {
@@ -100,6 +100,7 @@ impl Channels {
         };
 
         let channel = entry.insert(Channel {
+            local_id,
             remote_id: open.sender_channel,
             send_window: open.initial_window_size,
             receive_window: 0,
@@ -110,7 +111,7 @@ impl Channels {
             close_sent: false,
         });
 
-        write.encode(&channel.confirmation(local_id))?;
+        write.encode(&channel.confirmation())?;
         Ok(())
     }
 
@@ -344,6 +345,7 @@ impl Channels {
 
 #[derive(Debug)]
 struct Channel {
+    local_id: u32,
     remote_id: u32,
     send_window: u32,
     receive_window: u32,
@@ -358,12 +360,7 @@ impl Channel {
     /// Poll this channel to update state and forward outgoing messages
     ///
     /// Yields `Ready` as soon as messages have been encoded into `write`.
-    fn poll(
-        &mut self,
-        local_id: u32,
-        write: &mut WriteState,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Error>> {
+    fn poll(&mut self, write: &mut WriteState, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let limit = self.send_limit();
         let Some(state) = &mut self.process else {
             return Poll::Pending;
@@ -390,7 +387,7 @@ impl Channel {
                     Poll::Pending => {
                         ready!(exiting.deadline.as_mut().poll(cx));
                         warn!(
-                            channel = local_id,
+                            channel = self.local_id,
                             "shell did not exit after PTY EOF; killing"
                         );
                         exiting.process.start_kill();
@@ -471,10 +468,10 @@ impl Channel {
         Ord::min(self.maximum_packet_size, self.send_window) as usize
     }
 
-    fn confirmation(&self, local_id: u32) -> ChannelOpenConfirmation {
+    fn confirmation(&self) -> ChannelOpenConfirmation {
         ChannelOpenConfirmation {
             recipient_channel: self.remote_id,
-            sender_channel: local_id,
+            sender_channel: self.local_id,
             initial_window_size: 0,
             maximum_packet_size: MAX_PACKET_LEN - 64, // Leave some room for packet overhead
         }
