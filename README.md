@@ -30,6 +30,7 @@ If any features you need are missing, please open an issue or submit a pull requ
 - Key exchange:
   - [`mlkem768x25519-sha256`](https://www.rfc-editor.org/rfc/rfc10042.html)
   - [`curve25519-sha256`](https://www.rfc-editor.org/rfc/rfc8731)
+  - [`ecdh-sha2-nistp384`](https://www.rfc-editor.org/rfc/rfc5656)
 - Public key:
   - [`ed25519`](https://www.rfc-editor.org/rfc/rfc8709)
   - [`ecdsa-sha2-nistp256`](https://www.rfc-editor.org/rfc/rfc5656)
