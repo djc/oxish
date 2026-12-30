@@ -288,16 +288,7 @@ impl Channels {
             }
         }
 
-        if channel.state.receive_window < INITIAL_WINDOW_SIZE / 2 {
-            debug!(channel_id = %data.recipient_channel, "receive window low; sending window adjust");
-            let bytes_to_add = INITIAL_WINDOW_SIZE - channel.state.receive_window;
-            channel.state.receive_window = INITIAL_WINDOW_SIZE;
-            write.encode(&ChannelWindowAdjust {
-                recipient_channel: channel.state.remote_id,
-                bytes_to_add,
-            })?;
-        }
-
+        channel.state.adjust_window(write)?;
         debug!(len = %data.data.len(), "received channel data");
         Ok(match &mut channel.process {
             Some(process) => Some((process, &data.data)),
@@ -464,6 +455,21 @@ impl ChannelState {
         write.encode(&ChannelData {
             recipient_channel: self.remote_id,
             data: Cow::Borrowed(data),
+        })
+    }
+
+    /// Adjust the receive window once more than half of it has been used up
+    fn adjust_window(&mut self, write: &mut WriteState) -> Result<(), ProtoError> {
+        let bytes_to_add = INITIAL_WINDOW_SIZE.saturating_sub(self.receive_window);
+        if bytes_to_add <= INITIAL_WINDOW_SIZE / 2 {
+            return Ok(());
+        }
+
+        debug!(channel_id = %self.local_id, "receive window low; sending window adjust");
+        self.receive_window += bytes_to_add;
+        write.encode(&ChannelWindowAdjust {
+            recipient_channel: self.remote_id,
+            bytes_to_add,
         })
     }
 
