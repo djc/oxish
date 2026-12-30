@@ -373,37 +373,8 @@ impl Channel {
             ProcessState::Running(process) => process,
             ProcessState::Closed => return Poll::Pending,
             ProcessState::Exiting(exiting) => {
-                match exiting.process.poll_wait(cx) {
-                    Poll::Ready(Ok(status)) => {
-                        if let Some(status) = status.code() {
-                            write.encode(&ChannelRequest {
-                                recipient_channel: self.state.remote_id,
-                                r#type: ChannelRequestType::ExitStatus(status as u32),
-                                want_reply: false,
-                            })?;
-                        }
-                    }
-                    Poll::Ready(Err(error)) => warn!(%error, "error waiting for shell to exit"),
-                    // A killed shell has no exit code to forward, so close the channel
-                    // right away. Tokio reaps the killed process in the background once
-                    // the `Process` is dropped.
-                    Poll::Pending => {
-                        ready!(exiting.deadline.as_mut().poll(cx));
-                        warn!(
-                            channel = self.state.local_id,
-                            "shell did not exit after PTY EOF; killing"
-                        );
-                        exiting.process.start_kill();
-                    }
-                };
-
+                ready!(exiting.poll(&mut self.state, write, cx))?;
                 self.process = Some(ProcessState::Closed);
-                debug_assert!(!self.state.close_sent);
-                self.state.close_sent = true;
-                write.encode(&ChannelClose {
-                    recipient_channel: self.state.remote_id,
-                })?;
-
                 return Poll::Ready(Ok(()));
             }
         };
@@ -556,6 +527,45 @@ impl Exiting {
             process,
             deadline: Box::pin(time::sleep(EXIT_GRACE_PERIOD)),
         }
+    }
+
+    fn poll(
+        &mut self,
+        state: &mut ChannelState,
+        write: &mut WriteState,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), ProtoError>> {
+        match self.process.poll_wait(cx) {
+            Poll::Ready(Ok(status)) => {
+                if let Some(status) = status.code() {
+                    write.encode(&ChannelRequest {
+                        recipient_channel: state.remote_id,
+                        r#type: ChannelRequestType::ExitStatus(status as u32),
+                        want_reply: false,
+                    })?;
+                }
+            }
+            Poll::Ready(Err(error)) => warn!(%error, "error waiting for shell to exit"),
+            // A killed shell has no exit code to forward, so close the channel
+            // right away. Tokio reaps the killed process in the background once
+            // the `Process` is dropped.
+            Poll::Pending => {
+                ready!(self.deadline.as_mut().poll(cx));
+                warn!(
+                    channel = state.local_id,
+                    "shell did not exit after PTY EOF; killing"
+                );
+                self.process.start_kill();
+            }
+        };
+
+        debug_assert!(!state.close_sent);
+        state.close_sent = true;
+        write.encode(&ChannelClose {
+            recipient_channel: state.remote_id,
+        })?;
+
+        Poll::Ready(Ok(()))
     }
 }
 
