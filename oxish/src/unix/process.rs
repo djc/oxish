@@ -8,7 +8,6 @@ use std::{
     env, io,
     os::fd::{AsFd, OwnedFd},
     pin::pin,
-    process,
     task::ready,
 };
 
@@ -202,19 +201,29 @@ impl Process {
         }
     }
 
-    /// Wait for the shell process to exit and reap it
-    pub(crate) fn poll_wait(
+    /// Wait for the process to exit and send its exit status (if any) to the client
+    pub(crate) fn poll_exit(
         &mut self,
+        state: &mut ChannelState,
+        write: &mut WriteState,
         cx: &mut Context<'_>,
-    ) -> Poll<io::Result<process::ExitStatus>> {
-        let future = self.child.wait();
-        let pinned = pin!(future);
-        pinned.poll(cx)
+    ) -> Poll<Result<(), Error>> {
+        let result = pin!(self.child.wait()).poll(cx);
+        match ready!(result) {
+            Ok(status) => {
+                if let Some(status) = status.code() {
+                    state.send_exit_status(status as u32, write)?;
+                }
+            }
+            Err(error) => warn!(%error, "error waiting for shell to exit"),
+        }
+
+        Poll::Ready(Ok(()))
     }
 
     /// Send `SIGKILL` to the shell process
     ///
-    /// Use [`Self::poll_wait()`] after calling this to reap the zombie process.
+    /// Tokio reaps the zombie process in the background once `self` is dropped.
     pub(crate) fn start_kill(&mut self) {
         if let Err(error) = self.child.start_kill() {
             warn!(%error, "error killing process");
