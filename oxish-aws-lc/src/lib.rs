@@ -812,7 +812,7 @@ struct Sha256;
 
 impl Hash for Sha256 {
     fn start(&self) -> Box<dyn HashContext> {
-        Box::new(Sha256Context(digest::Context::new(&digest::SHA256)))
+        Box::new(Context(digest::Context::new(&digest::SHA256)))
     }
 
     fn output_len(&self) -> usize {
@@ -820,9 +820,9 @@ impl Hash for Sha256 {
     }
 }
 
-struct Sha256Context(digest::Context);
+struct Context(digest::Context);
 
-impl HashContext for Sha256Context {
+impl HashContext for Context {
     fn update(&mut self, data: &[u8]) {
         self.0.update(data);
     }
