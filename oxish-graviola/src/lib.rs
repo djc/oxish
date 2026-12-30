@@ -3,7 +3,7 @@ use std::sync::Arc;
 use graviola::{
     aead::AesGcm,
     hashing::{Hash as GHash, HashContext as GHashContext, Sha256 as GSha256, Sha384 as GSha384},
-    key_agreement::{mlkem768, x25519},
+    key_agreement::{mlkem768, p384, x25519},
     random,
     signing::{
         ecdsa::{self, Curve, P256, P384},
@@ -122,6 +122,7 @@ impl CryptoProvider for Provider {
         match algorithm {
             KeyExchangeAlgorithm::MlKem768X25519Sha256 => Ok(&Mlkem768X25519Kx),
             KeyExchangeAlgorithm::Curve25519Sha256 => Ok(&X25519Kx),
+            KeyExchangeAlgorithm::EcdhSha2Nistp384 => Ok(&P384Kx),
             _ => Err(CryptoError::UnknownAlgorithm),
         }
     }
@@ -131,6 +132,7 @@ impl CryptoProvider for Provider {
             KeyExchangeAlgorithm::MlKem768X25519Sha256 | KeyExchangeAlgorithm::Curve25519Sha256 => {
                 Ok(&Sha256)
             }
+            KeyExchangeAlgorithm::EcdhSha2Nistp384 => Ok(&Sha384),
             _ => Err(CryptoError::UnknownAlgorithm),
         }
     }
@@ -140,6 +142,7 @@ impl CryptoProvider for Provider {
             key_exchange: &[
                 KeyExchangeAlgorithm::MlKem768X25519Sha256,
                 KeyExchangeAlgorithm::Curve25519Sha256,
+                KeyExchangeAlgorithm::EcdhSha2Nistp384,
             ],
             public_key: &[
                 PublicKeyAlgorithm::EcdsaSha2Nistp256,
@@ -357,6 +360,35 @@ impl ActiveKeyExchange for X25519KeyExchange {
     }
 }
 
+/// The `ecdh-sha2-nistp384` key exchange
+struct P384Kx;
+
+impl KeyExchange for P384Kx {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+        Ok(Box::new(P384KeyExchange))
+    }
+}
+
+struct P384KeyExchange;
+
+impl ActiveKeyExchange for P384KeyExchange {
+    fn complete(self: Box<Self>, peer_public_key: &[u8]) -> Result<AgreedKey, CryptoError> {
+        let private_key = p384::PrivateKey::new_random().map_err(|_| CryptoError::NoRandomness)?;
+        let public_key = private_key.public_key_uncompressed().to_vec();
+
+        let peer = p384::PublicKey::from_x962_uncompressed(peer_public_key)
+            .map_err(|_| CryptoError::KeyRejected)?;
+        let shared = private_key
+            .diffie_hellman(&peer)
+            .map_err(|_| CryptoError::KeyAgreementFailed)?;
+
+        Ok(AgreedKey {
+            public_key,
+            shared_secret: SharedSecret::from(shared.0.to_vec()),
+        })
+    }
+}
+
 struct Ed25519Key {
     key: Ed25519SigningKey,
     public_key: Vec<u8>,
@@ -501,6 +533,18 @@ impl Hash for Sha256 {
 
     fn output_len(&self) -> usize {
         32
+    }
+}
+
+struct Sha384;
+
+impl Hash for Sha384 {
+    fn start(&self) -> Box<dyn HashContext> {
+        Box::new(Context::<GSha384>(GSha384::new()))
+    }
+
+    fn output_len(&self) -> usize {
+        48
     }
 }
 
