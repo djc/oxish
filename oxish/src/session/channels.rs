@@ -1,10 +1,8 @@
 use core::{
     fmt,
     ops::ControlFlow,
-    pin::Pin,
     str,
     task::{Context, Poll, ready},
-    time::Duration,
 };
 use std::{
     borrow::Cow,
@@ -21,7 +19,6 @@ use proto::{
     },
     named::ChannelType,
 };
-use tokio::time::{self, Sleep};
 use tracing::{debug, info, warn};
 
 use crate::{Error, platform::Process};
@@ -210,8 +207,10 @@ impl Channels {
                 channel.start_process(Some(command), &pty_req, write)?;
             }
             ChannelRequestType::WindowChange(window_change) => match &channel.process {
-                Some(ProcessState::Running(process)) => process.resize(&window_change)?,
-                _ => warn!("window-change request without running terminal"),
+                Some(ProcessState::Running(process) | ProcessState::Exiting(process)) => {
+                    process.resize(&window_change)?
+                }
+                None => warn!("window-change request without running terminal"),
             },
             // Should be sent by the server only, ignore when received from clients
             ChannelRequestType::ExitStatus(status) => {
@@ -303,8 +302,10 @@ impl Channels {
 
         debug!(len = %data.data.len(), "received channel data");
         Ok(match &mut channel.process {
-            Some(ProcessState::Running(process)) => Some((process, &data.data)),
-            _ => None,
+            Some(ProcessState::Running(process) | ProcessState::Exiting(process)) => {
+                Some((process, &data.data))
+            }
+            None => None,
         })
     }
 
@@ -334,9 +335,7 @@ impl Channels {
         // any) and drop the channel. Tokio reaps the killed process in the background once the
         // `Process` is dropped.
         match &mut channel.process {
-            Some(
-                ProcessState::Running(process) | ProcessState::Exiting(Exiting { process, .. }),
-            ) => {
+            Some(ProcessState::Running(process) | ProcessState::Exiting(process)) => {
                 debug!(channel_id = %close.recipient_channel, "received channel close from client; killing shell");
                 process.start_kill();
             }
@@ -369,8 +368,8 @@ impl Channel {
 
         let process = match state {
             ProcessState::Running(process) => process,
-            ProcessState::Exiting(exiting) => {
-                ready!(exiting.poll(&mut self.state, write, cx))?;
+            ProcessState::Exiting(process) => {
+                ready!(process.poll_exit(&mut self.state, write, cx))?;
                 self.process = None;
                 self.state.send_close(write)?;
                 return Poll::Ready(Ok(()));
@@ -379,14 +378,9 @@ impl Channel {
 
         match ready!(process.poll_output(&mut self.state, write, cx))? {
             ControlFlow::Continue(()) => {}
-            // The PTY can report EOF slightly before the shell becomes reapable, so
-            // hold the channel open until the shell has been waited on; its exit
-            // status must reach the client before the channel close. PTY EOF only
-            // means all user fds were closed, not that the shell exited, so bound
-            // the wait with a grace period after which the shell is killed.
             ControlFlow::Break(()) => {
                 if let Some(ProcessState::Running(process)) = self.process.take() {
-                    self.process = Some(ProcessState::Exiting(Exiting::new(process)));
+                    self.process = Some(ProcessState::Exiting(process));
                 }
             }
         }
@@ -457,7 +451,7 @@ impl fmt::Debug for Channel {
 /// Protocol state for a channel, independent of the process attached to it
 #[derive(Debug)]
 pub(crate) struct ChannelState {
-    local_id: u32,
+    pub(crate) local_id: u32,
     remote_id: u32,
     send_window: u32,
     receive_window: u32,
@@ -529,46 +523,8 @@ impl ChannelState {
 
 enum ProcessState {
     Running(Process),
-    /// Waiting to reap the exited shell, until the deadline
-    Exiting(Exiting),
-}
-
-/// A shell that is expected to close before a deadline
-struct Exiting {
-    process: Process,
-    deadline: Pin<Box<Sleep>>,
-}
-
-impl Exiting {
-    fn new(process: Process) -> Self {
-        Self {
-            process,
-            deadline: Box::pin(time::sleep(EXIT_GRACE_PERIOD)),
-        }
-    }
-
-    fn poll(
-        &mut self,
-        state: &mut ChannelState,
-        write: &mut WriteState,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Error>> {
-        Poll::Ready(match self.process.poll_exit(state, write, cx) {
-            Poll::Ready(result) => result,
-            // A killed shell has no exit code to forward, so close the channel
-            // right away. Tokio reaps the killed process in the background once
-            // the `Process` is dropped.
-            Poll::Pending => {
-                ready!(self.deadline.as_mut().poll(cx));
-                warn!(
-                    channel = state.local_id,
-                    "shell did not exit after PTY EOF; killing"
-                );
-                self.process.start_kill();
-                Ok(())
-            }
-        })
-    }
+    /// Waiting to reap the process after it closed its output
+    Exiting(Process),
 }
 
 #[derive(Debug)]
@@ -620,8 +576,6 @@ impl<'a> TryFrom<IncomingPacket<'a>> for IncomingChannelMessage<'a> {
 }
 
 const INITIAL_WINDOW_SIZE: u32 = 16 * MAX_PACKET_LEN;
-/// How long to wait for a shell to become reapable after its PTY reports EOF
-const EXIT_GRACE_PERIOD: Duration = Duration::from_secs(5);
 
 /// Environment variable holding the command requested by the client when a forced command runs
 const ORIGINAL_COMMAND_ENV: &str = "SSH_ORIGINAL_COMMAND";
