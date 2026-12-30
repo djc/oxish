@@ -184,6 +184,10 @@ pub enum KeyExchangeAlgorithm<'a> {
     ///
     /// As defined in <https://www.rfc-editor.org/rfc/rfc8731>.
     Curve25519Sha256,
+    /// `ecdh-sha2-nistp384` key exchange algorithm: ECDH using NIST P-384
+    ///
+    /// As defined in <https://www.rfc-editor.org/rfc/rfc5656>.
+    EcdhSha2Nistp384,
     /// A key exchange algorithm not known to this implementation
     Unknown(&'a str),
 }
@@ -193,7 +197,7 @@ impl KeyExchangeAlgorithm<'_> {
     pub fn post_quantum_secure(&self) -> bool {
         match self {
             Self::MlKem768X25519Sha256 => true,
-            Self::Curve25519Sha256 | Self::Unknown(_) => false,
+            Self::Curve25519Sha256 | Self::EcdhSha2Nistp384 | Self::Unknown(_) => false,
         }
     }
 }
@@ -203,6 +207,7 @@ impl<'a> Named<'a> for KeyExchangeAlgorithm<'a> {
         match name {
             "mlkem768x25519-sha256" => Self::MlKem768X25519Sha256,
             "curve25519-sha256" => Self::Curve25519Sha256,
+            "ecdh-sha2-nistp384" => Self::EcdhSha2Nistp384,
             _ => Self::Unknown(name),
         }
     }
@@ -211,6 +216,7 @@ impl<'a> Named<'a> for KeyExchangeAlgorithm<'a> {
         match self {
             Self::MlKem768X25519Sha256 => "mlkem768x25519-sha256",
             Self::Curve25519Sha256 => "curve25519-sha256",
+            Self::EcdhSha2Nistp384 => "ecdh-sha2-nistp384",
             Self::Unknown(name) => name,
         }
     }
