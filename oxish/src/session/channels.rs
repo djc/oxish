@@ -372,6 +372,7 @@ impl Channel {
             ProcessState::Exiting(exiting) => {
                 ready!(exiting.poll(&mut self.state, write, cx))?;
                 self.process = Some(ProcessState::Closed);
+                self.state.send_close(write)?;
                 return Poll::Ready(Ok(()));
             }
         };
@@ -575,7 +576,6 @@ impl Exiting {
             }
         };
 
-        state.send_close(write)?;
         Poll::Ready(Ok(()))
     }
 }
