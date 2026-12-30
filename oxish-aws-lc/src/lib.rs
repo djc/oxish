@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use ::aws_lc_rs::{
     aead::{AES_128_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey},
-    agreement::{self, EphemeralPrivateKey, X25519},
+    agreement::{self, ECDH_P384, EphemeralPrivateKey, X25519},
     digest,
     kem::ML_KEM_768,
     rand,
@@ -164,6 +164,7 @@ impl CryptoProvider for Provider {
         match algorithm {
             KeyExchangeAlgorithm::MlKem768X25519Sha256 => Ok(&Mlkem768X25519Kx),
             KeyExchangeAlgorithm::Curve25519Sha256 => Ok(&X25519Kx),
+            KeyExchangeAlgorithm::EcdhSha2Nistp384 => Ok(&P384Kx),
             _ => Err(CryptoError::UnknownAlgorithm),
         }
     }
@@ -173,6 +174,7 @@ impl CryptoProvider for Provider {
             KeyExchangeAlgorithm::MlKem768X25519Sha256 | KeyExchangeAlgorithm::Curve25519Sha256 => {
                 Ok(&Sha256)
             }
+            KeyExchangeAlgorithm::EcdhSha2Nistp384 => Ok(&Sha384),
             _ => Err(CryptoError::UnknownAlgorithm),
         }
     }
@@ -182,6 +184,7 @@ impl CryptoProvider for Provider {
             key_exchange: &[
                 KeyExchangeAlgorithm::MlKem768X25519Sha256,
                 KeyExchangeAlgorithm::Curve25519Sha256,
+                KeyExchangeAlgorithm::EcdhSha2Nistp384,
             ],
             public_key: &[
                 #[cfg(all(feature = "unstable", not(feature = "fips")))]
@@ -396,6 +399,15 @@ struct X25519Kx;
 impl KeyExchange for X25519Kx {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         Ok(Box::new(EcdhKeyExchange(&X25519)))
+    }
+}
+
+/// The `ecdh-sha2-nistp384` key exchange
+struct P384Kx;
+
+impl KeyExchange for P384Kx {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+        Ok(Box::new(EcdhKeyExchange(&ECDH_P384)))
     }
 }
 
@@ -817,6 +829,18 @@ impl Hash for Sha256 {
 
     fn output_len(&self) -> usize {
         digest::SHA256.output_len()
+    }
+}
+
+struct Sha384;
+
+impl Hash for Sha384 {
+    fn start(&self) -> Box<dyn HashContext> {
+        Box::new(Context(digest::Context::new(&digest::SHA384)))
+    }
+
+    fn output_len(&self) -> usize {
+        digest::SHA384.output_len()
     }
 }
 
