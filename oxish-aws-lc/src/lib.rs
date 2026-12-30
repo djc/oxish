@@ -395,16 +395,16 @@ struct X25519Kx;
 
 impl KeyExchange for X25519Kx {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
-        Ok(Box::new(X25519KeyExchange))
+        Ok(Box::new(EcdhKeyExchange(&X25519)))
     }
 }
 
-struct X25519KeyExchange;
+struct EcdhKeyExchange(&'static agreement::Algorithm);
 
-impl ActiveKeyExchange for X25519KeyExchange {
+impl ActiveKeyExchange for EcdhKeyExchange {
     fn complete(self: Box<Self>, peer_public_key: &[u8]) -> Result<AgreedKey, CryptoError> {
         let random = rand::SystemRandom::new();
-        let private_key = EphemeralPrivateKey::generate(&X25519, &random)
+        let private_key = EphemeralPrivateKey::generate(self.0, &random)
             .map_err(|_| CryptoError::KeyGenerationFailed)?;
         let public_key = private_key
             .compute_public_key()
@@ -412,7 +412,7 @@ impl ActiveKeyExchange for X25519KeyExchange {
             .as_ref()
             .to_vec();
 
-        let peer = agreement::UnparsedPublicKey::new(&X25519, peer_public_key);
+        let peer = agreement::UnparsedPublicKey::new(self.0, peer_public_key);
         let shared_secret = agreement::agree_ephemeral(
             private_key,
             peer,
