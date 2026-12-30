@@ -757,9 +757,8 @@ impl KeyExchangeStarted {
         let secret_bytes = completed.shared_secret.secret_bytes();
         let mut shared_secret = Vec::with_capacity(secret_bytes.len() + 5);
         match negotiated.key_exchange {
-            // RFC 8731 section 3 and RFC 5656 section 4: `K` is the raw ECDH output encoded
-            // as an mpint
-            KeyExchangeAlgorithm::Curve25519Sha256 | KeyExchangeAlgorithm::EcdhSha2Nistp384 => {
+            // RFC 5656 section 4: `K` is the raw ECDH output encoded as an mpint
+            KeyExchangeAlgorithm::EcdhSha2Nistp384 => {
                 encode_mpint(secret_bytes, &mut shared_secret)
             }
             // The PQ hybrid draft encodes `K` (a fixed-length hash output) as a string

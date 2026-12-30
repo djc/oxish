@@ -22,14 +22,12 @@ If any features you need are missing, please open an issue or submit a pull requ
 - Only supports Linux and macOS for now (looking for a Windows contributor)
 - Only supports public key authentication for now
 - No SFTP support yet
-- Requires clients with support for mlkem768x25519-sha256 key exchange (OpenSSH 9.9+)
 - No support for older cryptographic algorithms
 
 ## Supported cryptographic algorithms
 
 - Key exchange:
   - [`mlkem768x25519-sha256`](https://www.rfc-editor.org/rfc/rfc10042.html)
-  - [`curve25519-sha256`](https://www.rfc-editor.org/rfc/rfc8731)
   - [`ecdh-sha2-nistp384`](https://www.rfc-editor.org/rfc/rfc5656)
 - Public key:
   - [`ed25519`](https://www.rfc-editor.org/rfc/rfc8709)
@@ -48,7 +46,6 @@ If any features you need are missing, please open an issue or submit a pull requ
 - [RFC 5656][rfc5656]: Elliptic Curve Algorithm Integration in the Secure Shell Transport Layer
 - [RFC 6668][rfc6668]: SHA-2 Data Integrity Verification for the Secure Shell (SSH) Transport Layer Protocol
 - [RFC 8709][rfc8709]: Ed25519 and Ed448 Public Key Algorithms for the Secure Shell (SSH) Protocol
-- [RFC 8731][rfc8731]: Secure Shell (SSH) Key Exchange Method Using Curve25519 and Curve448
 - [RFC 9142][rfc9142]: Key Exchange (KEX) Method Updates and Recommendations for Secure Shell (SSH)
 
 [rfc4251]: https://www.rfc-editor.org/rfc/rfc4251
@@ -59,5 +56,4 @@ If any features you need are missing, please open an issue or submit a pull requ
 [rfc5656]: https://www.rfc-editor.org/rfc/rfc5656
 [rfc6668]: https://www.rfc-editor.org/rfc/rfc6668
 [rfc8709]: https://www.rfc-editor.org/rfc/rfc8709
-[rfc8731]: https://www.rfc-editor.org/rfc/rfc8731
 [rfc9142]: https://www.rfc-editor.org/rfc/rfc9142
