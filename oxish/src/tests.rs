@@ -178,6 +178,24 @@ async fn handshake_x25519_graviola() {
         .unwrap();
 }
 
+/// Exercise the ecdh-sha2-nistp384 key exchange against the aws-lc-rs provider
+#[cfg(feature = "aws-lc")]
+#[tokio::test]
+async fn handshake_p384_aws_lc() {
+    handshake_classic("ecdh-sha2-nistp384", aws_lc::DEFAULT_PROVIDER)
+        .await
+        .unwrap();
+}
+
+/// Exercise the ecdh-sha2-nistp384 key exchange against the graviola provider
+#[cfg(feature = "graviola")]
+#[tokio::test]
+async fn handshake_p384_graviola() {
+    handshake_classic("ecdh-sha2-nistp384", graviola::DEFAULT_PROVIDER)
+        .await
+        .unwrap();
+}
+
 /// Exercise a non-post-quantum `key_exchange` algorithm
 async fn handshake_classic(
     key_exchange: &str,
