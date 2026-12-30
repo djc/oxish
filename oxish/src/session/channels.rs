@@ -1,5 +1,5 @@
 use core::{
-    fmt, mem,
+    fmt,
     pin::Pin,
     str,
     task::{Context, Poll, ready},
@@ -130,9 +130,9 @@ impl Channels {
 
         match request.r#type {
             ChannelRequestType::Shell | ChannelRequestType::Exec(_)
-                if channel.process.is_some() =>
+                if channel.process.is_some() || channel.state.close_sent =>
             {
-                warn!(channel_id = %request.recipient_channel, "refusing request for channel with running shell");
+                warn!(channel_id = %request.recipient_channel, "refusing request for channel with running or exited shell");
                 if request.want_reply {
                     write.encode(&channel.failure())?;
                 }
@@ -339,7 +339,7 @@ impl Channels {
                 debug!(channel_id = %close.recipient_channel, "received channel close from client; killing shell");
                 process.start_kill();
             }
-            _ => {
+            None => {
                 debug!(channel_id = %close.recipient_channel, "received channel close from client; removing")
             }
         }
@@ -354,6 +354,7 @@ struct Channel {
     state: ChannelState,
     env: Vec<(String, String)>,
     pty: Option<PtyReq<'static>>,
+    /// The running process, if any; dropped once it has exited
     process: Option<ProcessState>,
 }
 
@@ -368,10 +369,9 @@ impl Channel {
 
         let process = match state {
             ProcessState::Running(process) => process,
-            ProcessState::Closed => return Poll::Pending,
             ProcessState::Exiting(exiting) => {
                 ready!(exiting.poll(&mut self.state, write, cx))?;
-                self.process = Some(ProcessState::Closed);
+                self.process = None;
                 self.state.send_close(write)?;
                 return Poll::Ready(Ok(()));
             }
@@ -391,8 +391,8 @@ impl Channel {
             // means all user fds were closed, not that the shell exited, so bound
             // the wait with a grace period after which the shell is killed.
             Poll::Ready(Ok(0)) => {
-                if let ProcessState::Running(process) = mem::replace(state, ProcessState::Closed) {
-                    *state = ProcessState::Exiting(Exiting::new(process));
+                if let Some(ProcessState::Running(process)) = self.process.take() {
+                    self.process = Some(ProcessState::Exiting(Exiting::new(process)));
                 }
 
                 self.state.send_eof(write)?;
@@ -522,8 +522,6 @@ enum ProcessState {
     Running(Process),
     /// Waiting to reap the exited shell, until the deadline
     Exiting(Exiting),
-    /// Exit status (if any) and close have been sent; waiting for the client's close
-    Closed,
 }
 
 impl fmt::Debug for ProcessState {
@@ -531,7 +529,6 @@ impl fmt::Debug for ProcessState {
         match self {
             Self::Running(_) => f.debug_tuple("Running").field(&"...").finish(),
             Self::Exiting(exiting) => f.debug_tuple("Exiting").field(exiting).finish(),
-            Self::Closed => f.debug_tuple("Closed").finish(),
         }
     }
 }
