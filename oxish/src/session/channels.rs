@@ -244,7 +244,7 @@ impl Channels {
             return Ok(());
         };
 
-        channel.send_data(banner.as_bytes(), write)?;
+        channel.state.send_data(banner.as_bytes(), write)?;
         Ok(())
     }
 
@@ -437,31 +437,11 @@ impl Channel {
                 Poll::Ready(Err(error.into()))
             }
             Poll::Ready(Ok(n)) => {
-                self.send_data(&buf[..n], write)?;
+                self.state.send_data(&buf[..n], write)?;
                 Poll::Ready(Ok(()))
             }
             Poll::Pending => Poll::Pending,
         }
-    }
-
-    /// Send `data` to the client, consuming send window
-    ///
-    /// `data` is dropped if it exceeds [`Self::send_limit()`].
-    fn send_data(&mut self, data: &[u8], write: &mut WriteState) -> Result<(), ProtoError> {
-        if data.len() > self.state.send_limit() {
-            debug!(
-                len = data.len(),
-                limit = self.state.send_limit(),
-                "dropping channel data that does not fit"
-            );
-            return Ok(());
-        }
-
-        self.state.send_window -= data.len() as u32;
-        write.encode(&ChannelData {
-            recipient_channel: self.state.remote_id,
-            data: Cow::Borrowed(data),
-        })
     }
 
     fn confirmation(&self) -> ChannelOpenConfirmation {
@@ -518,6 +498,26 @@ struct ChannelState {
 }
 
 impl ChannelState {
+    /// Send `data` to the client, consuming send window
+    ///
+    /// `data` is dropped if it exceeds [`Self::send_limit()`].
+    fn send_data(&mut self, data: &[u8], write: &mut WriteState) -> Result<(), ProtoError> {
+        if data.len() > self.send_limit() {
+            debug!(
+                len = data.len(),
+                limit = self.send_limit(),
+                "dropping channel data that does not fit"
+            );
+            return Ok(());
+        }
+
+        self.send_window -= data.len() as u32;
+        write.encode(&ChannelData {
+            recipient_channel: self.remote_id,
+            data: Cow::Borrowed(data),
+        })
+    }
+
     /// Maximum amount of data that can be sent in a single packet right now
     ///
     /// Bounded by both the send window and the client's maximum packet size.
