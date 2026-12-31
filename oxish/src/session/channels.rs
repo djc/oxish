@@ -76,14 +76,7 @@ impl Channels {
         };
 
         let channel = entry.insert(Channel {
-            state: ChannelState {
-                local_id,
-                remote_id: open.sender_channel,
-                send_window: open.initial_window_size,
-                receive_window: 0,
-                maximum_packet_size: open.maximum_packet_size,
-                close_sent: false,
-            },
+            state: ChannelState::new(local_id, open),
             env: Vec::new(),
             pty: None,
             process: None,
@@ -422,6 +415,17 @@ pub(crate) struct ChannelState {
 }
 
 impl ChannelState {
+    fn new(local_id: u32, open: ChannelOpen<'_>) -> Self {
+        Self {
+            local_id,
+            remote_id: open.sender_channel,
+            send_window: open.initial_window_size,
+            receive_window: 0,
+            maximum_packet_size: open.maximum_packet_size,
+            close_sent: false,
+        }
+    }
+
     /// Send `data` to the client, consuming send window
     ///
     /// `data` is dropped if it exceeds [`Self::send_limit()`].
