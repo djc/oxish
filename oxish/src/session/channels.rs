@@ -11,8 +11,8 @@ use proto::{
     auth::KeyOptions,
     channels::{
         ChannelClose, ChannelData, ChannelEof, ChannelOpen, ChannelOpenConfirmation,
-        ChannelOpenFailure, ChannelRequest, ChannelRequestFailure, ChannelRequestSuccess,
-        ChannelRequestType, ChannelState, ChannelWindowAdjust, INITIAL_WINDOW_SIZE, PtyReq,
+        ChannelOpenFailure, ChannelRequest, ChannelRequestType, ChannelState, ChannelWindowAdjust,
+        INITIAL_WINDOW_SIZE, PtyReq,
     },
     named::ChannelType,
 };
@@ -110,7 +110,7 @@ impl Channels {
             {
                 warn!(channel_id = %request.recipient_channel, "refusing request for channel with running shell");
                 if request.want_reply {
-                    write.encode(&channel.failure())?;
+                    channel.state.send_request_failure(write)?;
                 }
                 return Ok(());
             }
@@ -131,7 +131,7 @@ impl Channels {
                     _ => {
                         debug!(name = env.name, "ignoring environment variable request");
                         if request.want_reply {
-                            write.encode(&channel.failure())?;
+                            channel.state.send_request_failure(write)?;
                         }
                         return Ok(());
                     }
@@ -156,7 +156,7 @@ impl Channels {
                     // TODO: support non-UTF-8 command
                     warn!(channel_id = %request.recipient_channel, "refusing exec request with non-UTF-8 command");
                     if request.want_reply {
-                        write.encode(&channel.failure())?;
+                        channel.state.send_request_failure(write)?;
                     }
                     return Ok(());
                 };
@@ -165,7 +165,7 @@ impl Channels {
                     // TODO: support non-PTY exec channel also
                     warn!(channel_id = %request.recipient_channel, "refusing exec request without pending pty-req");
                     if request.want_reply {
-                        write.encode(&channel.failure())?;
+                        channel.state.send_request_failure(write)?;
                     }
                     return Ok(());
                 };
@@ -192,28 +192,28 @@ impl Channels {
             ChannelRequestType::ExitStatus(status) => {
                 debug!(channel_id = %request.recipient_channel, exit_status = %status, "received exit-status from client");
                 if request.want_reply {
-                    write.encode(&channel.failure())?;
+                    channel.state.send_request_failure(write)?;
                 }
                 return Ok(());
             }
             // Agent forwarding is not supported -- only reply when asked
             ChannelRequestType::AuthAgentReq | ChannelRequestType::Unknown(_) => {
                 if request.want_reply {
-                    write.encode(&channel.failure())?;
+                    channel.state.send_request_failure(write)?;
                 }
                 return Ok(());
             }
             _ => {
                 warn!(request_type = ?request.r#type, "ignoring channel request");
                 if request.want_reply {
-                    write.encode(&channel.failure())?;
+                    channel.state.send_request_failure(write)?;
                 }
                 return Ok(());
             }
         }
 
         if request.want_reply {
-            write.encode(&channel.success())?;
+            channel.state.send_request_success(write)?;
         }
 
         let Some(banner) = banner else {
@@ -368,18 +368,6 @@ impl Channel {
             bytes_to_add: INITIAL_WINDOW_SIZE,
         })?;
         Ok(())
-    }
-
-    fn success(&self) -> ChannelRequestSuccess {
-        ChannelRequestSuccess {
-            recipient_channel: self.state.remote_id,
-        }
-    }
-
-    fn failure(&self) -> ChannelRequestFailure {
-        ChannelRequestFailure {
-            recipient_channel: self.state.remote_id,
-        }
     }
 }
 

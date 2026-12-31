@@ -109,6 +109,20 @@ impl ChannelState {
         })
     }
 
+    /// Send a success response to a channel request
+    pub fn send_request_success(&self, write: &mut WriteState) -> Result<(), ProtoError> {
+        write.encode(&ChannelRequestSuccess {
+            recipient_channel: self.remote_id,
+        })
+    }
+
+    /// Send a failure response to a channel request
+    pub fn send_request_failure(&self, write: &mut WriteState) -> Result<(), ProtoError> {
+        write.encode(&ChannelRequestFailure {
+            recipient_channel: self.remote_id,
+        })
+    }
+
     /// Maximum amount of data that can be sent in a single packet right now
     ///
     /// Bounded by both the send window and the client's maximum packet size.
