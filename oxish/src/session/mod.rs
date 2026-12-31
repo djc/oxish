@@ -8,9 +8,12 @@ use core::{
 #[cfg(debug_assertions)]
 use proto::SessionHostKey;
 use proto::{
-    Disconnect, GlobalRequest, MessageType, PacketHeader,
+    Disconnect, GlobalRequest, MessageType, PacketHeader, Pretty, ProtoError,
     auth::KeyOptions,
-    channels::{ChannelRequest, ChannelRequestType},
+    channels::{
+        ChannelClose, ChannelData, ChannelEof, ChannelOpen, ChannelRequest, ChannelRequestType,
+        ChannelWindowAdjust,
+    },
     crypto::CryptoProvider,
     key_exchange::{RekeyState, Rekeyed},
 };
@@ -22,7 +25,6 @@ use crate::KeyExchangeOutput;
 use crate::{Connection, Error, Reader};
 
 mod channels;
-use channels::IncomingChannelMessage;
 pub(crate) use channels::{ChannelState, Channels};
 
 /// A single SSH session's state
@@ -91,8 +93,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Session<T> {
 
     /// Handle a received packet, yielding `Break` once the client has disconnected
     ///
-    /// Transport-layer messages are handled here; channel messages are dispatched to
-    /// [`Channels::handle()`]. Replies are encoded into the connection's write buffer, which
+    /// Transport-layer messages are handled here; channel messages are dispatched to the
+    /// relevant [`Channels`] method. Replies are encoded into the connection's write buffer, which
     /// the caller is expected to flush.
     fn receive(&mut self, header: PacketHeader) -> Result<ControlFlow<()>, Error> {
         let packet = self.conn.read.decode(header)?;
@@ -137,22 +139,63 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Session<T> {
             MessageType::RequestSuccess | MessageType::RequestFailure => {
                 trace!(?packet.message_type, "ignoring unexpected global request reply");
             }
-            _ => {
-                let message = IncomingChannelMessage::try_from(packet)?;
+            MessageType::ChannelOpen => {
+                let open = ChannelOpen::try_from(packet)?;
+                debug!(message = %Pretty(&open), "handling channel message");
+                self.channels.open(open, &mut self.conn.write)?;
+            }
+            MessageType::ChannelRequest => {
+                let request = ChannelRequest::try_from(packet)?;
+                debug!(message = %Pretty(&request), "handling channel message");
                 // Warn about non-post-quantum key exchange when the client requests a PTY
-                let banner = match &message {
-                    IncomingChannelMessage::Request(request) => {
-                        banner(request, self.kx.client_identity(), self.post_quantum_kx)
-                    }
-                    _ => None,
-                };
-
-                self.channels.handle(
-                    message,
+                let banner = banner(&request, self.kx.client_identity(), self.post_quantum_kx);
+                self.channels.request(
+                    request,
                     &mut self.conn.write,
                     banner.as_deref(),
                     &self.options,
                 )?;
+            }
+            MessageType::ChannelData => {
+                let data = ChannelData::try_from(packet)?;
+                debug!(message = %Pretty(&data), "handling channel message");
+                self.channels.data(&data)?;
+            }
+            MessageType::ChannelWindowAdjust => {
+                let adjust = ChannelWindowAdjust::try_from(packet)?;
+                debug!(message = %Pretty(&adjust), "handling channel message");
+                self.channels.adjust_window(&adjust)?;
+            }
+            MessageType::ChannelEof => {
+                let eof = ChannelEof::try_from(packet)?;
+                debug!(message = %Pretty(&eof), "handling channel message");
+                self.channels.eof(&eof)?;
+            }
+            MessageType::ChannelClose => {
+                let close = ChannelClose::try_from(packet)?;
+                debug!(message = %Pretty(&close), "handling channel message");
+                self.channels.close(&close, &mut self.conn.write)?;
+            }
+            _ => {
+                return Err(ProtoError::UnexpectedMessage(
+                    packet.message_type,
+                    &[
+                        MessageType::Ignore,
+                        MessageType::Debug,
+                        MessageType::Disconnect,
+                        MessageType::KeyExchangeInit,
+                        MessageType::GlobalRequest,
+                        MessageType::RequestSuccess,
+                        MessageType::RequestFailure,
+                        MessageType::ChannelOpen,
+                        MessageType::ChannelRequest,
+                        MessageType::ChannelData,
+                        MessageType::ChannelWindowAdjust,
+                        MessageType::ChannelEof,
+                        MessageType::ChannelClose,
+                    ],
+                )
+                .into());
             }
         }
 

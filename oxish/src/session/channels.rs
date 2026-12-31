@@ -10,7 +10,7 @@ use std::{
 };
 
 use proto::{
-    IncomingPacket, MAX_PACKET_LEN, MessageType, Pretty, ProtoError, WriteState,
+    MAX_PACKET_LEN, ProtoError, WriteState,
     auth::KeyOptions,
     channels::{
         ChannelClose, ChannelData, ChannelEof, ChannelOpen, ChannelOpenConfirmation,
@@ -50,30 +50,11 @@ impl Channels {
         }
     }
 
-    /// Handle an incoming channel message, encoding any replies into `write`
-    ///
-    /// The `banner` (if any) is sent as channel data after a successful channel request.
-    pub(crate) fn handle(
+    pub(crate) fn open(
         &mut self,
-        message: IncomingChannelMessage<'_>,
+        open: ChannelOpen<'_>,
         write: &mut WriteState,
-        banner: Option<&str>,
-        options: &KeyOptions,
     ) -> Result<(), Error> {
-        debug!(message = %Pretty(&message), "handling channel message");
-        match message {
-            IncomingChannelMessage::Open(open) => self.open(open, write),
-            IncomingChannelMessage::Request(request) => {
-                self.request(request, write, banner, options)
-            }
-            IncomingChannelMessage::Data(data) => Ok(self.data(&data)?),
-            IncomingChannelMessage::WindowAdjust(adjust) => Ok(self.adjust_window(&adjust)?),
-            IncomingChannelMessage::Eof(eof) => Ok(self.eof(&eof)?),
-            IncomingChannelMessage::Close(close) => self.close(&close, write),
-        }
-    }
-
-    fn open(&mut self, open: ChannelOpen<'_>, write: &mut WriteState) -> Result<(), Error> {
         if open.r#type != ChannelType::Session {
             write.encode(&ChannelOpenFailure::unknown_type(open.sender_channel))?;
             return Ok(());
@@ -112,7 +93,10 @@ impl Channels {
         Ok(())
     }
 
-    fn request(
+    /// Handle a channel request, encoding any replies into `write`
+    ///
+    /// The `banner` (if any) is sent as channel data after a successful channel request.
+    pub(crate) fn request(
         &mut self,
         request: ChannelRequest<'_>,
         write: &mut WriteState,
@@ -250,7 +234,7 @@ impl Channels {
         Ok(())
     }
 
-    fn adjust_window(&mut self, adjust: &ChannelWindowAdjust) -> Result<(), ProtoError> {
+    pub(crate) fn adjust_window(&mut self, adjust: &ChannelWindowAdjust) -> Result<(), ProtoError> {
         let Some(channel) = self.channels.get_mut(&adjust.recipient_channel) else {
             return Err(ProtoError::InvalidPacket(
                 "channel window adjust for unknown channel ID",
@@ -268,7 +252,7 @@ impl Channels {
         Ok(())
     }
 
-    fn data(&mut self, data: &ChannelData<'_>) -> Result<(), ProtoError> {
+    pub(crate) fn data(&mut self, data: &ChannelData<'_>) -> Result<(), ProtoError> {
         let Some(channel) = self.channels.get_mut(&data.recipient_channel) else {
             return Err(ProtoError::InvalidPacket(
                 "channel data for unknown channel ID",
@@ -296,7 +280,7 @@ impl Channels {
         Ok(())
     }
 
-    fn eof(&mut self, eof: &ChannelEof) -> Result<(), ProtoError> {
+    pub(crate) fn eof(&mut self, eof: &ChannelEof) -> Result<(), ProtoError> {
         let Some(_) = self.channels.get_mut(&eof.recipient_channel) else {
             return Err(ProtoError::InvalidPacket(
                 "channel eof for unknown channel ID",
@@ -307,7 +291,11 @@ impl Channels {
         Ok(())
     }
 
-    fn close(&mut self, close: &ChannelClose, write: &mut WriteState) -> Result<(), Error> {
+    pub(crate) fn close(
+        &mut self,
+        close: &ChannelClose,
+        write: &mut WriteState,
+    ) -> Result<(), Error> {
         let Some(channel) = self.channels.get_mut(&close.recipient_channel) else {
             warn!(channel_id = %close.recipient_channel, "channel close for unknown channel ID");
             return Ok(());
@@ -518,54 +506,6 @@ impl ChannelState {
     /// Bounded by both the send window and the client's maximum packet size.
     pub(crate) fn send_limit(&self) -> usize {
         Ord::min(self.maximum_packet_size, self.send_window) as usize
-    }
-}
-
-#[derive(Debug)]
-pub(crate) enum IncomingChannelMessage<'a> {
-    Open(ChannelOpen<'a>),
-    Request(ChannelRequest<'a>),
-    Data(ChannelData<'a>),
-    WindowAdjust(ChannelWindowAdjust),
-    Eof(ChannelEof),
-    Close(ChannelClose),
-}
-
-impl<'a> TryFrom<IncomingPacket<'a>> for IncomingChannelMessage<'a> {
-    type Error = ProtoError;
-
-    fn try_from(packet: IncomingPacket<'a>) -> Result<Self, Self::Error> {
-        match packet.message_type {
-            MessageType::ChannelOpen => {
-                Ok(IncomingChannelMessage::Open(ChannelOpen::try_from(packet)?))
-            }
-            MessageType::ChannelRequest => Ok(IncomingChannelMessage::Request(
-                ChannelRequest::try_from(packet)?,
-            )),
-            MessageType::ChannelData => {
-                Ok(IncomingChannelMessage::Data(ChannelData::try_from(packet)?))
-            }
-            MessageType::ChannelWindowAdjust => Ok(IncomingChannelMessage::WindowAdjust(
-                ChannelWindowAdjust::try_from(packet)?,
-            )),
-            MessageType::ChannelEof => {
-                Ok(IncomingChannelMessage::Eof(ChannelEof::try_from(packet)?))
-            }
-            MessageType::ChannelClose => Ok(IncomingChannelMessage::Close(ChannelClose::try_from(
-                packet,
-            )?)),
-            _ => Err(ProtoError::UnexpectedMessage(
-                packet.message_type,
-                &[
-                    MessageType::ChannelOpen,
-                    MessageType::ChannelRequest,
-                    MessageType::ChannelData,
-                    MessageType::ChannelWindowAdjust,
-                    MessageType::ChannelEof,
-                    MessageType::ChannelClose,
-                ],
-            )),
-        }
     }
 }
 
