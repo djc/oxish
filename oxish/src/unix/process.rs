@@ -16,7 +16,7 @@ use std::{
 use bitflags::Flags;
 use proto::{
     WriteState,
-    channels::{Mode, PtyReq, WindowChange},
+    channels::{ChannelState, Mode, PtyReq, WindowChange},
 };
 use rustix::{
     fs::OFlags,
@@ -37,7 +37,7 @@ use tokio::{
 use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
-use crate::{Error, session::ChannelState};
+use crate::Error;
 
 pub(crate) struct Process {
     io: Io,

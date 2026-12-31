@@ -4,10 +4,7 @@ use core::{
     str,
     task::{Context, Poll, ready},
 };
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, btree_map::Entry},
-};
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use proto::{
     MAX_PACKET_LEN, ProtoError, WriteState,
@@ -15,7 +12,7 @@ use proto::{
     channels::{
         ChannelClose, ChannelData, ChannelEof, ChannelOpen, ChannelOpenConfirmation,
         ChannelOpenFailure, ChannelRequest, ChannelRequestFailure, ChannelRequestSuccess,
-        ChannelRequestType, ChannelWindowAdjust, PtyReq,
+        ChannelRequestType, ChannelState, ChannelWindowAdjust, INITIAL_WINDOW_SIZE, PtyReq,
     },
     named::ChannelType,
 };
@@ -402,118 +399,6 @@ impl fmt::Debug for Channel {
             .finish_non_exhaustive()
     }
 }
-
-/// Protocol state for a channel, independent of the process attached to it
-#[derive(Debug)]
-pub(crate) struct ChannelState {
-    pub(crate) local_id: u32,
-    remote_id: u32,
-    send_window: u32,
-    receive_window: u32,
-    maximum_packet_size: u32,
-    close_sent: bool,
-}
-
-impl ChannelState {
-    fn new(local_id: u32, open: ChannelOpen<'_>) -> Self {
-        Self {
-            local_id,
-            remote_id: open.sender_channel,
-            send_window: open.initial_window_size,
-            receive_window: 0,
-            maximum_packet_size: open.maximum_packet_size,
-            close_sent: false,
-        }
-    }
-
-    /// Send `data` to the client, consuming send window
-    ///
-    /// `data` is dropped if it exceeds [`Self::send_limit()`].
-    pub(crate) fn send_data(
-        &mut self,
-        data: &[u8],
-        write: &mut WriteState,
-    ) -> Result<(), ProtoError> {
-        if data.len() > self.send_limit() {
-            debug!(
-                len = data.len(),
-                limit = self.send_limit(),
-                "dropping channel data that does not fit"
-            );
-            return Ok(());
-        }
-
-        self.send_window -= data.len() as u32;
-        write.encode(&ChannelData {
-            recipient_channel: self.remote_id,
-            data: Cow::Borrowed(data),
-        })
-    }
-
-    /// Adjust the receive window once at least half of it has been used up
-    ///
-    /// The `queued` bytes that the process has yet to consume remain excluded from the window, so
-    /// that the client cannot make us buffer more than [`INITIAL_WINDOW_SIZE`].
-    ///
-    /// Yields `Ready` if a message has been encoded into `write`.
-    pub(crate) fn adjust_window(
-        &mut self,
-        queued: usize,
-        write: &mut WriteState,
-    ) -> Poll<Result<(), ProtoError>> {
-        let bytes_to_add = INITIAL_WINDOW_SIZE
-            .saturating_sub(self.receive_window)
-            .saturating_sub(queued as u32);
-        if bytes_to_add <= INITIAL_WINDOW_SIZE / 2 {
-            return Poll::Pending;
-        }
-
-        debug!(channel_id = %self.local_id, "receive window low; sending window adjust");
-        self.receive_window += bytes_to_add;
-        Poll::Ready(write.encode(&ChannelWindowAdjust {
-            recipient_channel: self.remote_id,
-            bytes_to_add,
-        }))
-    }
-
-    /// Close our side of the channel, which must happen at most once
-    fn send_close(&mut self, write: &mut WriteState) -> Result<(), ProtoError> {
-        debug_assert!(!self.close_sent);
-        self.close_sent = true;
-        write.encode(&ChannelClose {
-            recipient_channel: self.remote_id,
-        })
-    }
-
-    /// Send the exit status of the channel's process to the client
-    pub(crate) fn send_exit_status(
-        &self,
-        status: u32,
-        write: &mut WriteState,
-    ) -> Result<(), ProtoError> {
-        write.encode(&ChannelRequest {
-            recipient_channel: self.remote_id,
-            r#type: ChannelRequestType::ExitStatus(status),
-            want_reply: false,
-        })
-    }
-
-    /// Tell the client that no more data will be sent on this channel
-    pub(crate) fn send_eof(&self, write: &mut WriteState) -> Result<(), ProtoError> {
-        write.encode(&ChannelEof {
-            recipient_channel: self.remote_id,
-        })
-    }
-
-    /// Maximum amount of data that can be sent in a single packet right now
-    ///
-    /// Bounded by both the send window and the client's maximum packet size.
-    pub(crate) fn send_limit(&self) -> usize {
-        Ord::min(self.maximum_packet_size, self.send_window) as usize
-    }
-}
-
-const INITIAL_WINDOW_SIZE: u32 = 16 * MAX_PACKET_LEN;
 
 /// Environment variable holding the command requested by the client when a forced command runs
 const ORIGINAL_COMMAND_ENV: &str = "SSH_ORIGINAL_COMMAND";
